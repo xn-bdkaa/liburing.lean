@@ -80,11 +80,11 @@ def runProperty (env : Env) (p : Property) (iters baseSeed : Nat) (fixedSize : O
 
 def openFile (env : Env) (name : String) (flags : UInt32 := OpenFlags.rdwr ||| OpenFlags.creat ||| OpenFlags.trunc) :
     IO Int32 := do
-  env.ring.prepOpenat atFdcwd (env.dir / name).toString (flags ||| OpenFlags.cloexec) 0o600 0
+  discard <| env.ring.prepOpenat atFdcwd (env.dir / name).toString (flags ||| OpenFlags.cloexec) 0o600 0
   return (← (← env.ring.run1).check).toInt32
 
 def closeFd (env : Env) (fd : Int32) : IO Unit := do
-  env.ring.prepClose fd 0
+  discard <| env.ring.prepClose fd 0
   discard (← env.ring.run1).check
 
 def withFile (env : Env) (name : String) (k : Int32 → IO Unit) : IO Unit := do
@@ -99,7 +99,7 @@ def submitReap (ring : Ring) (n : Nat) : IO (Array Cqe) := do
   return out
 
 def writeAll (env : Env) (fd : Int32) (off : Nat) (data : ByteArray) : IO Unit := do
-  env.ring.prepWrite fd data off.toUInt64 0
+  discard <| env.ring.prepWrite fd data off.toUInt64 0
   let n ← (← env.ring.run1).check
   expect (n.toNat == data.size) s!"short write: {n} of {data.size}"
 
@@ -143,7 +143,7 @@ def roundtrip : Property where
     let spec ← genBufSpec
     return (s!"off={off} data={showBytes data} buf={repr spec}", withFile env "roundtrip" fun fd => do
       writeAll env fd off data
-      env.ring.prepRead fd (← spec.make data.size) data.size.toUInt32 off.toUInt64 7
+      discard <| env.ring.prepRead fd (← spec.make data.size) data.size.toUInt32 off.toUInt64 7
       let c ← env.ring.run1
       expect (c.userData == 7) s!"userData {c.userData}"
       let n ← c.check
@@ -185,14 +185,14 @@ def model : Property where
       for (writes, reads) in script do
         for h : i in [0:writes.size] do
           let (off, d) := writes[i]
-          env.ring.prepWrite fd d off.toUInt64 i.toUInt64
+          discard <| env.ring.prepWrite fd d off.toUInt64 i.toUInt64
         for c in ← submitReap env.ring writes.size do
           let n ← c.check
           let (off, d) := writes[c.userData.toNat]!
           expect (n.toNat == d.size) s!"write@{off}: {n} of {d.size}"
         for h : i in [0:reads.size] do
           let (off, len, spec, _) := reads[i]
-          env.ring.prepRead fd (← spec.make len) len.toUInt32 off.toUInt64 i.toUInt64
+          discard <| env.ring.prepRead fd (← spec.make len) len.toUInt32 off.toUInt64 i.toUInt64
         for c in ← submitReap env.ring reads.size do
           let n ← c.check
           let (off, len, _, expected) := reads[c.userData.toNat]!
@@ -213,12 +213,16 @@ def accounting : Property where
     for _ in [0:n] do ops := ops.push (← Gen.bool, ← Gen.u64)
     return (s!"{n} ops (queue entries {env.entries})", withFile env "accounting" fun fd => do
       writeAll env fd 0 (ByteArray.mk (Array.replicate 16 42))
+      let mut ids : Array OpId := #[]
       for (isRead, ud) in ops do
-        if isRead then env.ring.prepRead fd .empty 16 0 ud else env.ring.prepNop ud
+        ids := ids.push <| ←
+          if isRead then env.ring.prepRead fd .empty 16 0 ud else env.ring.prepNop ud
       let cs ← submitReap env.ring n
       for c in cs do discard c.check
       let sort (a : Array UInt64) := a.qsort (· < ·)
       expect (sort (cs.map (·.userData)) == sort (ops.map (·.2))) "userData multiset differs"
+      expect (ids.zip (ids.extract 1) |>.all fun (a, b) => a.val < b.val) "OpIds not increasing"
+      expect (sort (cs.map (·.opId.val)) == ids.map (·.val)) "Cqe.opId multiset differs from prep results"
       expect ((← env.ring.peekCqe).isNone) "extra completion"
       expect ((← env.ring.inflight) == 0) s!"inflight = {← env.ring.inflight}")
 
@@ -232,7 +236,7 @@ def sharedBufferUnchanged : Property where
       withFile env "shared" fun fd => do
         writeAll env fd 0 content
         let snapshot := buf.toList
-        env.ring.prepRead fd buf buf.size.toUInt32 0 0   -- `buf` is still used below
+        discard <| env.ring.prepRead fd buf buf.size.toUInt32 0 0   -- `buf` is still used below
         let c ← env.ring.run1
         discard c.check
         expect (buf.toList == snapshot) "shared buffer was mutated"
@@ -251,20 +255,20 @@ def badFd : Property where
         | 0 => pure (-1 : Int32)
         | 1 => pure (1000000 : Int32)
         | _ => do let fd ← openFile env "badfd"; closeFd env fd; pure fd
-      if isRead then env.ring.prepRead fd .empty len.toUInt32 0 1
-      else env.ring.prepWrite fd (ByteArray.mk (Array.replicate len 0)) 0 1
+      if isRead then discard <| env.ring.prepRead fd .empty len.toUInt32 0 1
+      else discard <| env.ring.prepWrite fd (ByteArray.mk (Array.replicate len 0)) 0 1
       let c ← env.ring.run1
       expect (c.res < 0) s!"res = {c.res}"
       expect ((← c.check.toBaseIO) matches .error _) "check did not throw"
-      env.ring.prepNop 2
+      discard <| env.ring.prepNop 2
       expect ((← env.ring.run1).res == 0) "ring unusable after error")
 
 /-- Opens a fresh ring, leaves `k` reads pending on an empty FIFO, and drops it. -/
 @[noinline] def dropRingWithPending (fifo : String) (k : Nat) : IO Unit := do
   let ring ← Ring.init 4
-  ring.prepOpenat atFdcwd fifo (OpenFlags.rdwr ||| OpenFlags.cloexec) 0 0
+  discard <| ring.prepOpenat atFdcwd fifo (OpenFlags.rdwr ||| OpenFlags.cloexec) 0 0
   let fd := (← (← ring.run1).check).toInt32
-  for i in [0:k] do ring.prepRead fd (ByteArray.emptyWithCapacity 64) 64 currentPos i.toUInt64
+  for i in [0:k] do discard <| ring.prepRead fd (ByteArray.emptyWithCapacity 64) 64 currentPos i.toUInt64
   discard ring.submit
   expect ((← ring.inflight).toNat == k) "inflight mismatch"
   -- `fd` is not closed: the ring's teardown must cope with pending ops either way
@@ -313,14 +317,14 @@ def vectored : Property where
     let desc := s!"base={base.size} writev@{woff} {segs.map (·.size)} readv@{roff} {lens} share={shareInput}"
     return (desc, withFile env "vectored" fun fd => do
       writeAll env fd 0 base
-      env.ring.prepWritev fd segs woff.toUInt64 1
+      discard <| env.ring.prepWritev fd segs woff.toUInt64 1
       let c ← env.ring.run1
       expect ((← c.check).toNat == (concatAll segs).size) s!"writev res {c.res}"
       expect (c.buffers.map (·.size) == segs.map (·.size)) "writev buffers not returned"
       let mut bufs := #[]
       for h : i in [0:lens.size] do bufs := bufs.push (← specs[i]!.make lens[i])
       let kept := if shareInput then bufs else #[]   -- an extra reference to the array
-      env.ring.prepReadv fd bufs (lens.map (·.toUInt32)) roff.toUInt64 2
+      discard <| env.ring.prepReadv fd bufs (lens.map (·.toUInt32)) roff.toUInt64 2
       let c ← env.ring.run1
       let n ← c.check
       expect (n.toNat == (concatAll expected).size) s!"readv res {n}, expected {(concatAll expected).size}"
@@ -341,12 +345,12 @@ def readvMismatch : Property where
       let before ← (← IO.mkRef (0 : Nat)).get
       discard <| pure before
       let r ← (Ring.init 4 >>= fun ring =>
-        ring.prepReadv 0 (Array.replicate nb .empty) (Array.replicate nl 1) 0 0).toBaseIO
+        discard <| ring.prepReadv 0 (Array.replicate nb .empty) (Array.replicate nl 1) 0 0).toBaseIO
       expect (r matches .error _) "expected EINVAL")
 
 /-! ### SQE flags and links -/
 
-def ecanceled : Int32 := -125
+def ecanceled : Int32 := -Errno.ecanceled
 
 /--
 A linked chain `write → read` sees the write even when the write is forced to
@@ -365,8 +369,8 @@ def linkOrder : Property where
     return (s!"{k} chains {chains.map fun (o, d) => (o, d.size)}", withFile env "links" fun fd => do
       for h : i in [0:chains.size] do
         let (off, d) := chains[i]
-        env.ring.prepWrite fd d off.toUInt64 (2 * i).toUInt64 (SqeFlags.ioLink ||| SqeFlags.async)
-        env.ring.prepRead fd (ByteArray.emptyWithCapacity d.size) d.size.toUInt32 off.toUInt64
+        discard <| env.ring.prepWrite fd d off.toUInt64 (2 * i).toUInt64 (SqeFlags.ioLink ||| SqeFlags.async)
+        discard <| env.ring.prepRead fd (ByteArray.emptyWithCapacity d.size) d.size.toUInt32 off.toUInt64
           (2 * i + 1).toUInt64
       for c in ← submitReap env.ring (2 * chains.size) do
         discard c.check
@@ -385,9 +389,9 @@ def linkFailure : Property where
     let hard ← Gen.bool
     return (s!"chain of {len + 1}, {if hard then "hard" else "soft"} links", do
       let flag := if hard then SqeFlags.ioHardlink else SqeFlags.ioLink
-      env.ring.prepRead (-1) .empty 8 0 0 flag
+      discard <| env.ring.prepRead (-1) .empty 8 0 0 flag
       for i in [1:len + 1] do
-        env.ring.prepNop i.toUInt64 (if i < len then flag else 0)
+        discard <| env.ring.prepNop i.toUInt64 (if i < len then flag else 0)
       let cs := (← submitReap env.ring (len + 1)).qsort (·.userData < ·.userData)
       expect (cs[0]!.res < 0 && cs[0]!.res != ecanceled) s!"head res {cs[0]!.res}"
       for c in cs[1:] do
@@ -415,7 +419,7 @@ def chainOverflow : Property where
       expect ((← ring.inflight).toNat == entries) s!"inflight {← ring.inflight}"
       discard <| submitReap ring entries
       expect ((← ring.inflight) == 0) "inflight after reap"
-      ring.prepNop 99
+      discard <| ring.prepNop 99
       expect ((← ring.run1).userData == 99) "ring unusable after overflow")
 
 /-- Unsupported SQE flags are rejected without queueing anything. -/
@@ -427,15 +431,15 @@ def badSqeFlags : Property where
     let isRead ← Gen.bool
     return (s!"flags {f}, {if isRead then "read" else "nop"}", do
       let ring ← Ring.init 4
-      let r ← (if isRead then ring.prepRead 0 (ByteArray.emptyWithCapacity 8) 8 0 0 f
-               else ring.prepNop 0 f).toBaseIO
+      let r ← (if isRead then discard <| ring.prepRead 0 (ByteArray.emptyWithCapacity 8) 8 0 0 f
+               else discard <| ring.prepNop 0 f).toBaseIO
       expect (r matches .error _) "accepted"
       expect ((← ring.inflight) == 0) "something was queued")
 
 /-! ### fsync, fallocate, statx -/
 
 def statxOf (env : Env) (name : String) : IO Statx := do
-  env.ring.prepStatx atFdcwd (env.dir / name).toString 0 StatxMask.basicStats 0
+  discard <| env.ring.prepStatx atFdcwd (env.dir / name).toString 0 StatxMask.basicStats 0
   let c ← env.ring.run1
   discard c.check
   let some b := c.buffer? | throw <| IO.userError "statx: no buffer"
@@ -457,7 +461,7 @@ def fileMeta : Property where
     let len ← Gen.nat 1 (size * 256)
     return (s!"size {data.size}, fallocate mode {mode} @{off}+{len}", withFile env "meta" fun fd => do
       writeAll env fd 0 data
-      env.ring.prepFsync fd (if datasync then FsyncFlags.datasync else 0) 0
+      discard <| env.ring.prepFsync fd (if datasync then FsyncFlags.datasync else 0) 0
       discard (← env.ring.run1).check
       let st ← statxOf env "meta"
       expect (st.size.toNat == data.size) s!"statx size {st.size}, expected {data.size}"
@@ -465,7 +469,7 @@ def fileMeta : Property where
       expect (st.mode &&& 0o777 == 0o600) s!"perms {st.mode &&& 0o777}"
       expect (st.mask &&& StatxMask.basicStats == StatxMask.basicStats) s!"mask {st.mask}"
       let fmode := #[0, FallocateMode.keepSize, FallocateMode.punchHole ||| FallocateMode.keepSize][mode]!
-      env.ring.prepFallocate fd fmode off.toUInt64 len.toUInt64 0
+      discard <| env.ring.prepFallocate fd fmode off.toUInt64 len.toUInt64 0
       discard (← env.ring.run1).check
       let st ← statxOf env "meta"
       let wantSize := if mode == 0 then max data.size (off + len) else data.size
@@ -473,7 +477,7 @@ def fileMeta : Property where
       if mode == 2 then
         let hole := min len (data.size - min off data.size)
         let m := modelWrite data off ⟨Array.replicate hole 0⟩
-        env.ring.prepRead fd (ByteArray.emptyWithCapacity m.size) m.size.toUInt32 0 0
+        discard <| env.ring.prepRead fd (ByteArray.emptyWithCapacity m.size) m.size.toUInt32 0 0
         let c ← env.ring.run1
         expect (c.buffer?.map (·.data) == some m.data) "punched hole not zeroed as modelled")
 
@@ -483,15 +487,187 @@ def statxMissing : Property where
   gen env _ := do
     let n ← Gen.u64
     return (s!"missing-{n}", do
-      env.ring.prepStatx atFdcwd (env.dir / s!"missing-{n}").toString 0 StatxMask.basicStats 0
+      discard <| env.ring.prepStatx atFdcwd (env.dir / s!"missing-{n}").toString 0 StatxMask.basicStats 0
       let c ← env.ring.run1
       expect (c.res == -2) s!"res {c.res}"
       expect ((c.buffer?.bind Statx.ofBytes?).isNone) "decoded a stat for a missing file")
 
+/-! ### Timeouts and cancellation -/
+
+def etime : Int32 := -Errno.etime
+def enoent : Int32 := -Errno.enoent
+def msNs (ms : Nat) : UInt64 := (ms * 1000000).toUInt64
+
+/-- Run `k` with an fd for an empty FIFO opened read-write, so reads on it
+block until cancelled. -/
+def withFifo (env : Env) (k : Int32 → IO Unit) : IO Unit := do
+  let fifo := env.dir / "fifo-t"
+  unless ← fifo.pathExists do
+    discard <| IO.Process.run { cmd := "mkfifo", args := #[fifo.toString] }
+  discard <| env.ring.prepOpenat atFdcwd fifo.toString (OpenFlags.rdwr ||| OpenFlags.cloexec) 0 0
+  let fd := (← (← env.ring.run1).check).toInt32
+  try k fd finally closeFd env fd
+
+def timed (act : IO α) : IO (α × Nat) := do
+  let t0 ← IO.monoNanosNow
+  let a ← act
+  return (a, (← IO.monoNanosNow) - t0)
+
+/-- A timeout fires no earlier than requested (and not absurdly late) with
+`-ETIME`. An op linked after it is cancelled, unless the timeout has
+`etimeSuccess`, in which case it runs. -/
+def timeoutFires : Property where
+  name := "timeout-fires"
+  gen _ _ := do
+    let ms ← Gen.nat 1 20
+    let succ ← Gen.bool
+    return (s!"{ms} ms, etimeSuccess={succ}", do
+      let ring ← Ring.init 4
+      let flags := if succ then TimeoutFlags.etimeSuccess else 0
+      let (cs, dt) ← timed do
+        discard <| ring.prepTimeout (msNs ms) 0 flags 1 SqeFlags.ioLink
+        discard <| ring.prepNop 2
+        submitReap ring 2
+      let cs := cs.qsort (·.userData < ·.userData)
+      expect (cs[0]!.res == etime) s!"timeout res {cs[0]!.res}"
+      expect (cs[1]!.res == (if succ then 0 else ecanceled)) s!"linked nop res {cs[1]!.res}"
+      expect (dt ≥ ms * 1000000) s!"fired after {dt} ns"
+      expect (dt < (ms + 500) * 1000000) s!"fired after {dt} ns")
+
+/-- A timeout with `count = k` completes with `0` as soon as `k` other ops
+have completed, long before its deadline. -/
+def timeoutCount : Property where
+  name := "timeout-count"
+  gen _ _ := do
+    let k ← Gen.nat 1 6
+    return (s!"count {k}", do
+      let ring ← Ring.init 16
+      let ((), dt) ← timed do
+        let t ← ring.prepTimeout (msNs 10000) k.toUInt32 0 0
+        for i in [0:k] do discard <| ring.prepNop (i + 1).toUInt64
+        for c in ← submitReap ring (k + 1) do
+          if c.opId == t then expect (c.res == 0) s!"timeout res {c.res}"
+          else discard c.check
+      expect (dt < 2000000000) s!"took {dt} ns")
+
+/-- A linked timeout cancels a read that never completes; an op that finishes
+first cancels its linked timeout instead. -/
+def linkTimeout : Property where
+  name := "link-timeout"
+  gen env _ := do
+    let ms ← Gen.nat 1 20
+    let expire ← Gen.bool
+    return (s!"{ms} ms, {if expire then "blocking read" else "nop"}", withFifo env fun fd => do
+      let op ← if expire then
+          env.ring.prepRead fd (ByteArray.emptyWithCapacity 64) 64 currentPos 1 SqeFlags.ioLink
+        else env.ring.prepNop 1 SqeFlags.ioLink
+      let t ← env.ring.prepLinkTimeout (msNs (if expire then ms else 10000)) 0 2
+      let (cs, dt) ← timed (submitReap env.ring 2)
+      let some c := cs.find? (·.opId == op) | throw <| IO.userError "op completion missing"
+      let some ct := cs.find? (·.opId == t) | throw <| IO.userError "timeout completion missing"
+      if expire then
+        expect (c.res == ecanceled) s!"read res {c.res}"
+        expect (c.buffers.size == 1) "cancelled read did not return its buffer"
+        expect (ct.res == etime) s!"timeout res {ct.res}"
+        expect (dt ≥ ms * 1000000) s!"cancelled after {dt} ns"
+      else
+        expect (c.res == 0) s!"nop res {c.res}"
+        expect (ct.res == ecanceled) s!"timeout res {ct.res}"
+        expect (dt < 2000000000) s!"took {dt} ns")
+
+/--
+Pending reads cancelled by `OpId` complete with `-ECANCELED` and hand back
+their buffers; the rest are cancelled together with `any ||| all`, whose
+result counts them. Nothing is left in flight.
+-/
+def cancelPending : Property where
+  name := "cancel-pending"
+  gen env _ := do
+    let k ← Gen.nat 1 6
+    let mut pick := #[]
+    for _ in [0:k] do pick := pick.push (← Gen.bool)
+    return (s!"{k} reads, cancel by id: {pick}", withFifo env fun fd => do
+      let mut reads := #[]
+      for i in [0:k] do
+        reads := reads.push (← env.ring.prepRead fd (ByteArray.emptyWithCapacity 32) 32 currentPos i.toUInt64)
+      discard env.ring.submit
+      let byId := (reads.zip pick).filterMap fun (r, p) => if p then some r else none
+      let mut cancels := #[]
+      for r in byId do cancels := cancels.push (← env.ring.prepCancel r 0 100)
+      for c in ← submitReap env.ring (2 * byId.size) do
+        if cancels.contains c.opId then
+          expect (c.res == 0) s!"cancel res {c.res}"
+        else
+          expect (byId.contains c.opId) s!"unexpected completion {repr c}"
+          expect (c.res == ecanceled && c.buffers.size == 1) s!"cancelled read: {repr c}"
+      let rest := k - byId.size
+      let all ← env.ring.prepCancel ⟨0⟩ (CancelFlags.any ||| CancelFlags.all) 200
+      for c in ← submitReap env.ring (rest + 1) do
+        if c.opId == all then expect (c.res == rest.toInt32) s!"cancel-all res {c.res}, expected {rest}"
+        else expect (c.res == ecanceled) s!"read res {c.res}"
+      expect ((← env.ring.inflight) == 0) s!"inflight {← env.ring.inflight}")
+
+/-- Cancelling or removing an op that already completed, or an id never
+issued, fails with `-ENOENT`. -/
+def cancelUnknown : Property where
+  name := "cancel-unknown"
+  gen _ _ := do
+    let completed ← Gen.bool
+    let isRemove ← Gen.bool
+    let bogus := (← Gen.nat (2^40) (2^63)).toUInt64
+    return (s!"{if completed then "completed op" else s!"never-issued id {bogus}"}, " ++
+        s!"{if isRemove then "timeout-remove" else "cancel"}", do
+      let ring ← Ring.init 4
+      let target ← if completed then do
+          let id ← ring.prepNop 0
+          discard ring.run1
+          pure id
+        else pure ⟨bogus⟩
+      discard <| if isRemove then ring.prepTimeoutRemove target 0 1 else ring.prepCancel target 0 1
+      let c ← ring.run1
+      expect (c.res == enoent) s!"res {c.res}")
+
+/-- A pending timeout can be removed (it completes with `-ECANCELED`) or
+updated to a short deadline (it then fires with `-ETIME`). -/
+def timeoutRemoveUpdate : Property where
+  name := "timeout-remove-update"
+  gen _ _ := do
+    let update ← Gen.bool
+    let ms ← Gen.nat 1 10
+    return (s!"{if update then s!"update to {ms} ms" else "remove"}", do
+      let ring ← Ring.init 4
+      let t ← ring.prepTimeout (msNs 10000) 0 0 1
+      discard ring.submit
+      let ((), dt) ← timed do
+        let op ← if update then ring.prepTimeoutUpdate t (msNs ms) 0 2 else ring.prepTimeoutRemove t 0 2
+        for c in ← submitReap ring 2 do
+          if c.opId == op then expect (c.res == 0) s!"{if update then "update" else "remove"} res {c.res}"
+          else expect (c.res == (if update then etime else ecanceled)) s!"timeout res {c.res}"
+      expect (dt < 2000000000) s!"took {dt} ns"
+      expect ((← ring.inflight) == 0) "inflight")
+
+/-- `waitCqeTimeout` returns `none` after the deadline on an idle ring, and a
+ready completion immediately. -/
+def waitTimeout : Property where
+  name := "wait-timeout"
+  gen _ _ := do
+    let ms ← Gen.nat 1 10
+    return (s!"{ms} ms", do
+      let ring ← Ring.init 4
+      let (r, dt) ← timed (ring.waitCqeTimeout (msNs ms))
+      expect r.isNone "got a completion from an idle ring"
+      expect (dt ≥ ms * 1000000) s!"returned after {dt} ns"
+      let id ← ring.prepNop 7
+      discard ring.submit
+      let (r, dt) ← timed (ring.waitCqeTimeout (msNs 5000))
+      expect (r.map (·.opId) == some id) s!"got {repr r}"
+      expect (dt < 1000000000) s!"took {dt} ns")
+
 def allProperties : List Property :=
   [roundtrip, model, accounting, sharedBufferUnchanged, badFd, dropPending,
    vectored, readvMismatch, linkOrder, linkFailure, chainOverflow, badSqeFlags,
-   fileMeta, statxMissing]
+   fileMeta, statxMissing, timeoutFires, timeoutCount, linkTimeout, cancelPending,
+   cancelUnknown, timeoutRemoveUpdate, waitTimeout]
 
 /-! ## Driver -/
 

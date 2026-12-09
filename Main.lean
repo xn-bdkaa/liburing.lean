@@ -14,9 +14,9 @@ def dropWithPendingRead : IO Unit := do
   let used ← do
     let ring ← Ring.init 4
     -- O_RDWR so the open doesn't block waiting for a writer
-    ring.prepOpenat atFdcwd fifo (OpenFlags.rdwr ||| OpenFlags.cloexec) 0 0
+    discard <| ring.prepOpenat atFdcwd fifo (OpenFlags.rdwr ||| OpenFlags.cloexec) 0 0
     let fd := (← (← ring.run1).check).toInt32
-    ring.prepRead fd (ByteArray.emptyWithCapacity 4096) 4096 currentPos 1
+    discard <| ring.prepRead fd (ByteArray.emptyWithCapacity 4096) 4096 currentPos 1
     discard ring.submit
     let n ← ring.inflight
     IO.println s!"pending read on fifo, inflight={n}"
@@ -30,7 +30,7 @@ def main : IO Unit := do
   let ring ← Ring.init 4
 
   -- NOPs, more than the queue size to exercise the auto-flush
-  for i in [0:6] do ring.prepNop (i.toUInt64 + 100)
+  for i in [0:6] do discard <| ring.prepNop (i.toUInt64 + 100)
   discard <| ring.submitAndWait 6
   for _ in [0:6] do
     let c ← ring.waitCqe
@@ -39,21 +39,21 @@ def main : IO Unit := do
 
   -- open / write / read / close a temp file
   let path := "/tmp/io_uring_lean4_test.txt"
-  ring.prepOpenat atFdcwd path
+  discard <| ring.prepOpenat atFdcwd path
     (OpenFlags.rdwr ||| OpenFlags.creat ||| OpenFlags.trunc ||| OpenFlags.cloexec) 0o644 1
   let fd := (← (← ring.run1).check).toInt32
   IO.println s!"openat: fd={fd}"
 
   let msg := "hello from io_uring\n".toUTF8
-  ring.prepWrite fd msg 0 2
+  discard <| ring.prepWrite fd msg 0 2
   let c ← ring.run1
   expect ((← c.check) == msg.size.toUInt32) "write length"
   expect (c.buffer?.map (·.size) == some msg.size) "write buffer returned"
   IO.println s!"write: {c.res} bytes"
 
   -- two reads in flight at once, at different offsets
-  ring.prepRead fd .empty 5 0 3
-  ring.prepRead fd (ByteArray.emptyWithCapacity 64) 64 6 4
+  discard <| ring.prepRead fd .empty 5 0 3
+  discard <| ring.prepRead fd (ByteArray.emptyWithCapacity 64) 64 6 4
   discard <| ring.submitAndWait 2
   let mut parts : Array (UInt64 × String) := #[]
   for _ in [0:2] do
@@ -65,12 +65,12 @@ def main : IO Unit := do
   IO.println s!"reads: {parts}"
   expect (parts.map (·.2) == #["hello", "from io_uring\n"]) "read contents"
 
-  ring.prepClose fd 5
+  discard <| ring.prepClose fd 5
   discard (← ring.run1).check
   IO.println "close: ok"
 
   -- errors: read from a closed fd
-  ring.prepRead fd .empty 8 0 6
+  discard <| ring.prepRead fd .empty 8 0 6
   let c ← ring.run1
   IO.println s!"read after close: res={c.res}"
   match ← c.check.toBaseIO with

@@ -11,6 +11,10 @@ linked chain, where `prep*` fails with `EBUSY` instead of splitting the chain.
 Nothing reaches the kernel until `submit`/`submitAndWait` (or such an
 automatic flush).
 
+Every `prep*` returns the new operation's `OpId`, which identifies it to
+`prepCancel`, `prepTimeoutRemove` and `prepTimeoutUpdate`, and is reported
+back in `Cqe.opId`. `userData` is carried through untouched for the caller.
+
 Buffers and paths passed to `prep*` are kept alive by the ring until the
 matching completion is reaped with `waitCqe`/`peekCqe`; buffers are handed
 back in `Cqe.buffers`.
@@ -86,7 +90,53 @@ def punchHole : UInt32 := 0x02
 def zeroRange : UInt32 := 0x10
 end FallocateMode
 
+/-! Timeout flags (`IORING_TIMEOUT_*`) for `prepTimeout`, `prepLinkTimeout`, `prepTimeoutUpdate`. -/
+namespace TimeoutFlags
+/-- The timeout is an absolute time on the chosen clock, not a duration. -/
+def abs          : UInt32 := 0x01
+/-- Use `CLOCK_BOOTTIME` (default: `CLOCK_MONOTONIC`). -/
+def boottime     : UInt32 := 0x04
+/-- Use `CLOCK_REALTIME`. -/
+def realtime     : UInt32 := 0x08
+/-- Expiry does not count as a failure: `res` is still `-ETIME`, but an
+SQE linked after the timeout (`SqeFlags.ioLink`) runs instead of being
+cancelled. -/
+def etimeSuccess : UInt32 := 0x20
+/-- Fire repeatedly (every period; `count` times, or forever if 0). -/
+def multishot    : UInt32 := 0x40
+end TimeoutFlags
+
+/-! Cancel flags (`IORING_ASYNC_CANCEL_*`) for `prepCancel`. -/
+namespace CancelFlags
+/-- Cancel every op matching the target, not just the first. -/
+def all : UInt32 := 0x01
+/-- Ignore the target and cancel any (with `all`: every) in-flight op. -/
+def any : UInt32 := 0x04
+end CancelFlags
+
+/-! Error numbers that io_uring results commonly carry (negated in `Cqe.res`). -/
+namespace Errno
+def enoent    : Int32 := 2
+def eintr     : Int32 := 4
+def ebadf     : Int32 := 9
+def ebusy     : Int32 := 16
+def einval    : Int32 := 22
+def etime     : Int32 := 62
+def ealready  : Int32 := 114
+def ecanceled : Int32 := 125
+end Errno
+
 /-! ## Completions -/
+
+/--
+Identifies a queued operation within its ring. Assigned by `prep*` from a
+per-ring counter starting at 1, so ids are never reused.
+-/
+structure OpId where
+  val : UInt64
+  deriving BEq, Hashable, Ord, Repr, Inhabited
+
+instance : ToString OpId := ⟨fun i => s!"op#{i.val}"⟩
 
 /-- A completion queue entry, copied out of the ring (already marked as seen). -/
 structure Cqe where
@@ -98,6 +148,8 @@ structure Cqe where
   After a successful read, buffer sizes reflect the bytes read. -/
   buffers : Array ByteArray := #[]
   userData : UInt64
+  /-- The op this completion belongs to, as returned by its `prep*`. -/
+  opId : OpId
   /-- Result of the operation; negative values are `-errno`. -/
   res : Int32
   flags : UInt32
@@ -108,7 +160,7 @@ def Cqe.buffer? (c : Cqe) : Option ByteArray := c.buffers[0]?
 
 instance : Repr Cqe where
   reprPrec c _ :=
-    s!"\{ userData := {c.userData}, res := {c.res}, flags := {c.flags}, " ++
+    s!"\{ opId := {c.opId}, userData := {c.userData}, res := {c.res}, flags := {c.flags}, " ++
     s!"buffers := {c.buffers.map (·.size)} bytes }"
 
 @[extern "lean_io_uring_check_res"]
@@ -192,7 +244,7 @@ opaque init (entries : UInt32) (flags : UInt32 := 0) : IO Ring
 
 /-- Queue a no-op. -/
 @[extern "lean_io_uring_prep_nop"]
-opaque prepNop (ring : @& Ring) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+opaque prepNop (ring : @& Ring) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /--
 Queue a read of up to `nbytes` from `fd` at `offset` (or `currentPos`).
@@ -203,7 +255,7 @@ in `Cqe.buffers`.
 -/
 @[extern "lean_io_uring_prep_read"]
 opaque prepRead (ring : @& Ring) (fd : Int32) (buf : ByteArray) (nbytes : UInt32)
-  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /--
 Queue a write of all of `buf` to `fd` at `offset` (or `currentPos`).
@@ -211,7 +263,7 @@ Queue a write of all of `buf` to `fd` at `offset` (or `currentPos`).
 -/
 @[extern "lean_io_uring_prep_write"]
 opaque prepWrite (ring : @& Ring) (fd : Int32) (buf : ByteArray)
-  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /--
 Queue `preadv`: buffer `i` receives up to `lens[i]` bytes, filled in order.
@@ -221,22 +273,22 @@ reused under the same rule as `prepRead`. The buffers come back in
 -/
 @[extern "lean_io_uring_prep_readv"]
 opaque prepReadv (ring : @& Ring) (fd : Int32) (bufs : Array ByteArray) (lens : @& Array UInt32)
-  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /-- Queue `pwritev` of all of `bufs`, in order. -/
 @[extern "lean_io_uring_prep_writev"]
 opaque prepWritev (ring : @& Ring) (fd : Int32) (bufs : Array ByteArray)
-  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /-- Queue `fsync(fd)`, or `fdatasync` with `FsyncFlags.datasync`. -/
 @[extern "lean_io_uring_prep_fsync"]
 opaque prepFsync (ring : @& Ring) (fd : Int32) (fsyncFlags : UInt32 := 0)
-  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /-- Queue `fallocate(fd, mode, offset, len)`. -/
 @[extern "lean_io_uring_prep_fallocate"]
 opaque prepFallocate (ring : @& Ring) (fd : Int32) (mode : UInt32) (offset len : UInt64)
-  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /--
 Queue `statx(dirfd, path, flags, mask)`. On success the completion's buffer
@@ -244,17 +296,56 @@ holds a `struct statx`; decode it with `Statx.ofBytes?`.
 -/
 @[extern "lean_io_uring_prep_statx"]
 opaque prepStatx (ring : @& Ring) (dirfd : Int32) (path : String) (flags mask : UInt32)
-  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /-- Queue `openat(dirfd, path, flags, mode)`. `Cqe.res` is the new fd. -/
 @[extern "lean_io_uring_prep_openat"]
 opaque prepOpenat (ring : @& Ring) (dirfd : Int32) (path : String) (flags : UInt32)
-  (mode : UInt32) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+  (mode : UInt32) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /-- Queue `close(fd)`. -/
 @[extern "lean_io_uring_prep_close"]
 opaque prepClose (ring : @& Ring) (fd : Int32) (userData : UInt64) (sqeFlags : UInt8 := 0) :
-  IO Unit
+  IO OpId
+
+/--
+Queue a timeout of `ns` nanoseconds (or an absolute time with
+`TimeoutFlags.abs`). Completes with `-ETIME` when it expires, or with `0` once
+`count` other completions have been posted (`count = 0`: only on expiry).
+-/
+@[extern "lean_io_uring_prep_timeout"]
+opaque prepTimeout (ring : @& Ring) (ns : UInt64) (count : UInt32 := 0) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/--
+Queue a deadline for the previous SQE, which must have been queued with
+`SqeFlags.ioLink`. If it expires first, that op is cancelled (`-ECANCELED`)
+and this completes with `-ETIME`; otherwise this completes with `-ECANCELED`.
+-/
+@[extern "lean_io_uring_prep_link_timeout"]
+opaque prepLinkTimeout (ring : @& Ring) (ns : UInt64) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue removal of the timeout `target`; it completes with `-ECANCELED`.
+This op completes with `0`, or `-ENOENT` if `target` is not a pending timeout. -/
+@[extern "lean_io_uring_prep_timeout_remove"]
+opaque prepTimeoutRemove (ring : @& Ring) (target : OpId) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue an update of the pending timeout `target` to `ns`. -/
+@[extern "lean_io_uring_prep_timeout_update"]
+opaque prepTimeoutUpdate (ring : @& Ring) (target : OpId) (ns : UInt64) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/--
+Queue cancellation of `target`. The target completes with `-ECANCELED` (its
+buffers are returned as usual). This op completes with `0`, `-ENOENT` if no
+such op is in flight, or `-EALREADY` if it is already running and cannot be
+interrupted. With `CancelFlags.all`, `res` is the number cancelled.
+-/
+@[extern "lean_io_uring_prep_cancel"]
+opaque prepCancel (ring : @& Ring) (target : OpId) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /-- `io_uring_submit`: returns the number of SQEs submitted. -/
 @[extern "lean_io_uring_submit"]
@@ -267,6 +358,10 @@ opaque submitAndWait (ring : @& Ring) (waitNr : UInt32) : IO UInt32
 /-- Block until a completion is available, then consume it. -/
 @[extern "lean_io_uring_wait_cqe"]
 opaque waitCqe (ring : @& Ring) : IO Cqe
+
+/-- Wait at most `ns` nanoseconds for a completion; `none` on timeout. -/
+@[extern "lean_io_uring_wait_cqe_timeout"]
+opaque waitCqeTimeout (ring : @& Ring) (ns : UInt64) : IO (Option Cqe)
 
 /-- Consume a completion if one is available, without blocking. -/
 @[extern "lean_io_uring_peek_cqe"]

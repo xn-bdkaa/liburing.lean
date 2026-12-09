@@ -7,10 +7,14 @@
 //   and returns, because SQE pointers are only valid until the next submit.
 //   If the submission queue is full, `prep*` submits pending SQEs first
 //   (except in the middle of a linked chain, which would split the chain).
-// - Every SQE carries a heap-allocated `op_t` as its kernel `user_data`. The
-//   record holds the caller's `userData` plus references to any Lean objects
-//   the kernel reads or writes (buffers, paths) and any C memory it needs
-//   (iovecs), so all of it stays alive until the matching CQE has been reaped.
+// - Every op gets a fresh 64-bit id (`OpId`, never reused within a ring) which
+//   is its kernel `user_data`; cancellation targets ops by this id. A per-ring
+//   table maps ids to heap-allocated `op_t` records holding the caller's
+//   `userData` plus references to any Lean objects the kernel reads or writes
+//   (buffers, paths) and any C memory it needs (iovecs, timespecs), so all of
+//   it stays alive until the op's final CQE has been reaped. Kernel user_data
+//   values not in the table (0 for our internal cancel, liburing's own
+//   timeout SQEs) are internal and never surface to Lean.
 // - A ring is NOT thread-safe; callers must not use one ring from several
 //   threads concurrently.
 
@@ -19,6 +23,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/uio.h>
 #include <lean/lean.h>
@@ -44,19 +49,92 @@ enum {
 };
 
 typedef struct {
+  uint64_t id;         // OpId: the kernel user_data
   uint64_t user_data;  // caller-visible user data
   uint8_t kind;        // OP_*
   lean_object *obj;    // owned; returned in Cqe.buffers (per `kind`), or NULL
   lean_object *keep;   // owned; only kept alive while in flight (paths), or NULL
   struct iovec *iov;   // owned; for vectored ops
   unsigned niov;
+  struct __kernel_timespec ts;  // for timeout ops
 } op_t;
+
+// Open-addressing hash table id -> op_t*, linear probing, key 0 = empty.
+typedef struct {
+  uint64_t *keys;
+  op_t **vals;
+  size_t cap;  // power of two (or 0)
+  size_t len;
+} optable_t;
 
 typedef struct {
   struct io_uring ring;
-  size_t inflight;     // ops prepared but not yet completed
+  optable_t ops;       // ops prepared but not yet completed
+  uint64_t next_id;    // next OpId; starts at 1
   uint8_t chain_open;  // last prepared SQE has IOSQE_IO_LINK / IOSQE_IO_HARDLINK
 } ring_t;
+
+static inline size_t optable_slot(const optable_t *t, uint64_t k) {
+  return (size_t)((k * 0x9E3779B97F4A7C15ull) >> 32) & (t->cap - 1);
+}
+
+static op_t *optable_get(const optable_t *t, uint64_t k) {
+  if (k == 0 || t->cap == 0) return NULL;
+  for (size_t i = optable_slot(t, k);; i = (i + 1) & (t->cap - 1)) {
+    if (t->keys[i] == k) return t->vals[i];
+    if (t->keys[i] == 0) return NULL;
+  }
+}
+
+static void optable_put_nogrow(optable_t *t, uint64_t k, op_t *v) {
+  size_t i = optable_slot(t, k);
+  while (t->keys[i] != 0) i = (i + 1) & (t->cap - 1);
+  t->keys[i] = k;
+  t->vals[i] = v;
+  t->len++;
+}
+
+// Returns 0, or ENOMEM.
+static int optable_put(optable_t *t, uint64_t k, op_t *v) {
+  if ((t->len + 1) * 2 > t->cap) {
+    size_t ncap = t->cap ? t->cap * 2 : 64;
+    optable_t n = { calloc(ncap, sizeof(uint64_t)), calloc(ncap, sizeof(op_t *)), ncap, 0 };
+    if (!n.keys || !n.vals) {
+      free(n.keys);
+      free(n.vals);
+      return ENOMEM;
+    }
+    for (size_t i = 0; i < t->cap; i++)
+      if (t->keys[i]) optable_put_nogrow(&n, t->keys[i], t->vals[i]);
+    free(t->keys);
+    free(t->vals);
+    *t = n;
+  }
+  optable_put_nogrow(t, k, v);
+  return 0;
+}
+
+// Backward-shift deletion keeps probe chains intact without tombstones.
+static void optable_del(optable_t *t, uint64_t k) {
+  if (t->cap == 0) return;
+  size_t mask = t->cap - 1, i = optable_slot(t, k);
+  while (t->keys[i] != k) {
+    if (t->keys[i] == 0) return;
+    i = (i + 1) & mask;
+  }
+  t->len--;
+  for (size_t j = (i + 1) & mask; t->keys[j] != 0; j = (j + 1) & mask) {
+    size_t home = optable_slot(t, t->keys[j]);
+    // Move j into the hole at i unless its home lies cyclically in (i, j].
+    if (((j - home) & mask) >= ((j - i) & mask)) {
+      t->keys[i] = t->keys[j];
+      t->vals[i] = t->vals[j];
+      i = j;
+    }
+  }
+  t->keys[i] = 0;
+  t->vals[i] = NULL;
+}
 
 // SQE flags accepted from Lean. Others are rejected until their prerequisites
 // are bound: FIXED_FILE (registered files), BUFFER_SELECT (provided buffers),
@@ -78,7 +156,7 @@ static void op_release(op_t *op) {
 // still be writing into a buffer we hold. Cancel them all and drain the CQ.
 static void ring_finalize(void *p) {
   ring_t *r = (ring_t *)p;
-  if (r->inflight > 0) {
+  if (r->ops.len > 0) {
     struct io_uring_sqe *sqe = io_uring_get_sqe(&r->ring);
     if (!sqe) {
       io_uring_submit(&r->ring);
@@ -86,10 +164,10 @@ static void ring_finalize(void *p) {
     }
     if (sqe) {
       io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ANY);
-      io_uring_sqe_set_data(sqe, NULL);  // internal: no op record
+      io_uring_sqe_set_data64(sqe, 0);  // internal: no op record
     }
     io_uring_submit(&r->ring);
-    while (r->inflight > 0) {
+    while (r->ops.len > 0) {
       struct io_uring_cqe *cqe;
       int e = io_uring_wait_cqe(&r->ring, &cqe);
       if (e == -EINTR) continue;
@@ -98,15 +176,17 @@ static void ring_finalize(void *p) {
         // ring mapping) rather than risk the kernel writing into freed memory.
         return;
       }
-      op_t *op = (op_t *)io_uring_cqe_get_data(cqe);
+      op_t *op = optable_get(&r->ops, cqe->user_data);
       if (op && !(cqe->flags & IORING_CQE_F_MORE)) {
+        optable_del(&r->ops, op->id);
         op_release(op);
-        r->inflight--;
       }
       io_uring_cqe_seen(&r->ring, cqe);
     }
   }
   io_uring_queue_exit(&r->ring);
+  free(r->ops.keys);
+  free(r->ops.vals);
   free(r);
 }
 
@@ -142,45 +222,38 @@ static op_t *op_new(uint64_t user_data, uint8_t kind, lean_object *obj, lean_obj
     *err = io_errno(ENOMEM);
     return NULL;
   }
-  *op = (op_t){ user_data, kind, obj, keep, NULL, 0 };
+  *op = (op_t){ .user_data = user_data, .kind = kind, .obj = obj, .keep = keep };
   return op;
 }
 
 // Get an SQE for `op` with `sqe_flags` set and the record attached.
 // Takes ownership of `op`; releases it and stores an IO error on failure.
 static struct io_uring_sqe *op_sqe(ring_t *r, op_t *op, uint8_t sqe_flags, lean_object **err) {
-  if (sqe_flags & ~ALLOWED_SQE_FLAGS) {
-    op_release(op);
-    *err = io_errno(EINVAL);
-    return NULL;
-  }
-  struct io_uring_sqe *sqe = io_uring_get_sqe(&r->ring);
+  int e = 0;
+  struct io_uring_sqe *sqe = NULL;
+  if (sqe_flags & ~ALLOWED_SQE_FLAGS) { e = EINVAL; goto fail; }
+  op->id = r->next_id++;
+  if ((e = optable_put(&r->ops, op->id, op))) goto fail;
+  sqe = io_uring_get_sqe(&r->ring);
   if (!sqe) {
-    if (r->chain_open) {
-      // Flushing now would submit a linked chain without its tail.
-      op_release(op);
-      *err = io_errno(EBUSY);
-      return NULL;
-    }
+    // Flushing in the middle of a linked chain would submit it without its tail.
+    if (r->chain_open) { e = EBUSY; goto unregister; }
     int n = io_uring_submit(&r->ring);
-    if (n < 0) {
-      op_release(op);
-      *err = io_errno(-n);
-      return NULL;
-    }
+    if (n < 0) { e = -n; goto unregister; }
     sqe = io_uring_get_sqe(&r->ring);
-    if (!sqe) {
-      op_release(op);
-      *err = io_errno(EBUSY);
-      return NULL;
-    }
+    if (!sqe) { e = EBUSY; goto unregister; }
   }
   // io_uring_prep_* helpers leave user_data and flags alone, so set them up front.
-  io_uring_sqe_set_data(sqe, op);
+  io_uring_sqe_set_data64(sqe, op->id);
   io_uring_sqe_set_flags(sqe, sqe_flags);
   r->chain_open = (sqe_flags & LINK_FLAGS) != 0;
-  r->inflight++;
   return sqe;
+unregister:
+  optable_del(&r->ops, op->id);
+fail:
+  op_release(op);
+  *err = io_errno(e);
+  return NULL;
 }
 
 /* ---------- read buffers ---------- */
@@ -204,15 +277,18 @@ static lean_object *array1(lean_object *x) {
   return a;
 }
 
-// Cqe := { buffers : Array ByteArray, userData : UInt64, res : Int32, flags : UInt32 }
-// Object fields come first, then scalars largest-first.
-static lean_obj_res mk_cqe(uint64_t user_data, int32_t res, uint32_t flags, lean_object *buffers) {
+// Cqe := { buffers : Array ByteArray, userData : UInt64, opId : OpId, res : Int32, flags : UInt32 }
+// Object fields come first, then scalars largest-first (in declaration order
+// among equal sizes). `OpId` is a single-field structure over UInt64, which
+// Lean represents as a plain uint64_t.
+static lean_obj_res mk_cqe(const op_t *op, int32_t res, uint32_t flags, lean_object *buffers) {
   const unsigned base = sizeof(void *);
-  lean_object *o = lean_alloc_ctor(0, 1, sizeof(uint64_t) + 2 * sizeof(uint32_t));
+  lean_object *o = lean_alloc_ctor(0, 1, 2 * sizeof(uint64_t) + 2 * sizeof(uint32_t));
   lean_ctor_set(o, 0, buffers);
-  lean_ctor_set_uint64(o, base, user_data);
-  lean_ctor_set_uint32(o, base + sizeof(uint64_t), (uint32_t)res);
-  lean_ctor_set_uint32(o, base + sizeof(uint64_t) + sizeof(uint32_t), flags);
+  lean_ctor_set_uint64(o, base, op->user_data);
+  lean_ctor_set_uint64(o, base + 8, op->id);
+  lean_ctor_set_uint32(o, base + 16, (uint32_t)res);
+  lean_ctor_set_uint32(o, base + 20, flags);
   return o;
 }
 
@@ -246,16 +322,33 @@ static lean_object *take_buffers(op_t *op, int32_t res) {
   }
 }
 
+// Kernel user_data values we use for SQEs that have no op record: our own
+// cancel-all in the finalizer, and liburing's internal timeout SQEs.
+static inline int internal_user_data(uint64_t ud) {
+  return ud == 0 || ud == LIBURING_UDATA_TIMEOUT;
+}
+
+static lean_obj_res unknown_op_error(uint64_t ud) {
+  char msg[96];
+  snprintf(msg, sizeof msg, "io_uring: completion for unknown op id %llu", (unsigned long long)ud);
+  return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
+}
+
 // Turn a reaped CQE into a Lean `Cqe`, retiring its op record unless more
-// CQEs will follow for it (multishot). Returns NULL for internal CQEs.
-static lean_object *reap(ring_t *r, struct io_uring_cqe *cqe) {
-  op_t *op = (op_t *)io_uring_cqe_get_data(cqe);
-  if (!op) return NULL;
+// CQEs will follow for it (multishot). Returns NULL for internal CQEs, and
+// stores an IO error in *err for a completion whose id we never issued (or
+// already retired), which would indicate a bug in this shim.
+static lean_object *reap(ring_t *r, struct io_uring_cqe *cqe, lean_object **err) {
+  op_t *op = optable_get(&r->ops, cqe->user_data);
+  if (!op) {
+    if (!internal_user_data(cqe->user_data)) *err = unknown_op_error(cqe->user_data);
+    return NULL;
+  }
   if (cqe->flags & IORING_CQE_F_MORE)
-    return mk_cqe(op->user_data, cqe->res, cqe->flags, lean_mk_empty_array());
-  lean_object *res = mk_cqe(op->user_data, cqe->res, cqe->flags, take_buffers(op, cqe->res));
+    return mk_cqe(op, cqe->res, cqe->flags, lean_mk_empty_array());
+  lean_object *res = mk_cqe(op, cqe->res, cqe->flags, take_buffers(op, cqe->res));
+  optable_del(&r->ops, op->id);
   op_release(op);
-  r->inflight--;
   return res;
 }
 
@@ -266,7 +359,8 @@ LEAN_EXPORT lean_obj_res lean_io_uring_queue_init(uint32_t entries, uint32_t fla
   pthread_once(&g_ring_class_once, register_ring_class);
   ring_t *r = malloc(sizeof *r);
   if (!r) return io_errno(ENOMEM);
-  r->inflight = 0;
+  r->ops = (optable_t){ NULL, NULL, 0, 0 };
+  r->next_id = 1;
   r->chain_open = 0;
   int e = io_uring_queue_init(entries, &r->ring, flags);
   if (e < 0) {
@@ -287,17 +381,24 @@ LEAN_EXPORT lean_obj_res lean_io_uring_queue_init(uint32_t entries, uint32_t fla
   struct io_uring_sqe *sqe = op_sqe(ring_of(rg), op, sqe_flags, &err);   \
   if (!sqe) return err;
 
-// Ring.prepNop (ring : @& Ring) (userData : UInt64) (sqeFlags : UInt8) : IO Unit
+// Every prep returns the new op's OpId.
+#define RETURN_ID() return lean_io_result_mk_ok(lean_box_uint64(sqe->user_data))
+
+static inline struct __kernel_timespec ns_to_ts(uint64_t ns) {
+  return (struct __kernel_timespec){ (int64_t)(ns / 1000000000u), (long long)(ns % 1000000000u) };
+}
+
+// Ring.prepNop (ring : @& Ring) (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_nop(b_lean_obj_arg rg, uint64_t user_data,
                                                 uint8_t sqe_flags, lean_obj_arg w) {
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_nop(sqe);
-  return io_unit();
+  RETURN_ID();
 }
 
 // Ring.prepRead (ring : @& Ring) (fd : Int32) (buf : ByteArray) (nbytes : UInt32)
-//   (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8) : IO Unit
+//   (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_read(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg buf,
                                                  uint32_t nbytes, uint64_t offset,
                                                  uint64_t user_data, uint8_t sqe_flags,
@@ -306,11 +407,11 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_read(b_lean_obj_arg rg, uint32_t fd,
   BEGIN(OP_READ, buf, NULL)
   SQE()
   io_uring_prep_read(sqe, (int32_t)fd, lean_sarray_cptr(buf), nbytes, offset);
-  return io_unit();
+  RETURN_ID();
 }
 
 // Ring.prepWrite (ring : @& Ring) (fd : Int32) (buf : ByteArray) (offset : UInt64)
-//   (userData : UInt64) (sqeFlags : UInt8) : IO Unit
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_write(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg buf,
                                                   uint64_t offset, uint64_t user_data,
                                                   uint8_t sqe_flags, lean_obj_arg w) {
@@ -318,11 +419,11 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_write(b_lean_obj_arg rg, uint32_t fd
   SQE()
   io_uring_prep_write(sqe, (int32_t)fd, lean_sarray_cptr(buf),
                       (unsigned)lean_sarray_size(buf), offset);
-  return io_unit();
+  RETURN_ID();
 }
 
 // Ring.prepReadv (ring : @& Ring) (fd : Int32) (bufs : Array ByteArray) (lens : @& Array UInt32)
-//   (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8) : IO Unit
+//   (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 // Buffer i receives up to lens[i] bytes; each is reused under the same rule as prepRead.
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_readv(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg bufs,
                                                   b_lean_obj_arg lens, uint64_t offset,
@@ -356,11 +457,11 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_readv(b_lean_obj_arg rg, uint32_t fd
   op->niov = (unsigned)n;
   SQE()
   io_uring_prep_readv(sqe, (int32_t)fd, iov, (unsigned)n, offset);
-  return io_unit();
+  RETURN_ID();
 }
 
 // Ring.prepWritev (ring : @& Ring) (fd : Int32) (bufs : Array ByteArray) (offset : UInt64)
-//   (userData : UInt64) (sqeFlags : UInt8) : IO Unit
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_writev(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg bufs,
                                                    uint64_t offset, uint64_t user_data,
                                                    uint8_t sqe_flags, lean_obj_arg w) {
@@ -383,22 +484,22 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_writev(b_lean_obj_arg rg, uint32_t f
   op->niov = (unsigned)n;
   SQE()
   io_uring_prep_writev(sqe, (int32_t)fd, iov, (unsigned)n, offset);
-  return io_unit();
+  RETURN_ID();
 }
 
 // Ring.prepFsync (ring : @& Ring) (fd : Int32) (fsyncFlags : UInt32)
-//   (userData : UInt64) (sqeFlags : UInt8) : IO Unit
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_fsync(b_lean_obj_arg rg, uint32_t fd, uint32_t fsync_flags,
                                                   uint64_t user_data, uint8_t sqe_flags,
                                                   lean_obj_arg w) {
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_fsync(sqe, (int32_t)fd, fsync_flags);
-  return io_unit();
+  RETURN_ID();
 }
 
 // Ring.prepFallocate (ring : @& Ring) (fd : Int32) (mode : UInt32) (offset len : UInt64)
-//   (userData : UInt64) (sqeFlags : UInt8) : IO Unit
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_fallocate(b_lean_obj_arg rg, uint32_t fd, uint32_t mode,
                                                       uint64_t offset, uint64_t len,
                                                       uint64_t user_data, uint8_t sqe_flags,
@@ -406,11 +507,11 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_fallocate(b_lean_obj_arg rg, uint32_
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_fallocate(sqe, (int32_t)fd, (int)mode, offset, len);
-  return io_unit();
+  RETURN_ID();
 }
 
 // Ring.prepStatx (ring : @& Ring) (dirfd : Int32) (path : String) (flags mask : UInt32)
-//   (userData : UInt64) (sqeFlags : UInt8) : IO Unit
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 // The completion's buffer holds a `struct statx` (decode with `Statx.ofBytes?`).
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_statx(b_lean_obj_arg rg, uint32_t dirfd, lean_obj_arg path,
                                                   uint32_t flags, uint32_t mask,
@@ -421,11 +522,11 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_statx(b_lean_obj_arg rg, uint32_t di
   SQE()
   io_uring_prep_statx(sqe, (int32_t)dirfd, lean_string_cstr(path), (int)flags, mask,
                       (struct statx *)lean_sarray_cptr(buf));
-  return io_unit();
+  RETURN_ID();
 }
 
 // Ring.prepOpenat (ring : @& Ring) (dirfd : Int32) (path : String) (flags mode : UInt32)
-//   (userData : UInt64) (sqeFlags : UInt8) : IO Unit
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_openat(b_lean_obj_arg rg, uint32_t dirfd, lean_obj_arg path,
                                                    uint32_t flags, uint32_t mode,
                                                    uint64_t user_data, uint8_t sqe_flags,
@@ -433,16 +534,78 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_openat(b_lean_obj_arg rg, uint32_t d
   BEGIN(OP_PLAIN, NULL, path)
   SQE()
   io_uring_prep_openat(sqe, (int32_t)dirfd, lean_string_cstr(path), (int)flags, (mode_t)mode);
-  return io_unit();
+  RETURN_ID();
 }
 
-// Ring.prepClose (ring : @& Ring) (fd : Int32) (userData : UInt64) (sqeFlags : UInt8) : IO Unit
+// Ring.prepClose (ring : @& Ring) (fd : Int32) (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_close(b_lean_obj_arg rg, uint32_t fd, uint64_t user_data,
                                                   uint8_t sqe_flags, lean_obj_arg w) {
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_close(sqe, (int32_t)fd);
-  return io_unit();
+  RETURN_ID();
+}
+
+
+/* ---------- timeouts and cancellation ---------- */
+
+// Ring.prepTimeout (ring : @& Ring) (ns : UInt64) (count flags : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_timeout(b_lean_obj_arg rg, uint64_t ns, uint32_t count,
+                                                    uint32_t flags, uint64_t user_data,
+                                                    uint8_t sqe_flags, lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  op->ts = ns_to_ts(ns);
+  SQE()
+  io_uring_prep_timeout(sqe, &op->ts, count, flags);
+  RETURN_ID();
+}
+
+// Ring.prepLinkTimeout (ring : @& Ring) (ns : UInt64) (flags : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_link_timeout(b_lean_obj_arg rg, uint64_t ns, uint32_t flags,
+                                                         uint64_t user_data, uint8_t sqe_flags,
+                                                         lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  op->ts = ns_to_ts(ns);
+  SQE()
+  io_uring_prep_link_timeout(sqe, &op->ts, flags);
+  RETURN_ID();
+}
+
+// Ring.prepTimeoutRemove (ring : @& Ring) (target : OpId) (flags : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_timeout_remove(b_lean_obj_arg rg, uint64_t target,
+                                                           uint32_t flags, uint64_t user_data,
+                                                           uint8_t sqe_flags, lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  SQE()
+  io_uring_prep_timeout_remove(sqe, target, flags);
+  RETURN_ID();
+}
+
+// Ring.prepTimeoutUpdate (ring : @& Ring) (target : OpId) (ns : UInt64) (flags : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_timeout_update(b_lean_obj_arg rg, uint64_t target,
+                                                           uint64_t ns, uint32_t flags,
+                                                           uint64_t user_data, uint8_t sqe_flags,
+                                                           lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  op->ts = ns_to_ts(ns);
+  SQE()
+  io_uring_prep_timeout_update(sqe, &op->ts, target, flags);
+  RETURN_ID();
+}
+
+// Ring.prepCancel (ring : @& Ring) (target : OpId) (flags : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_cancel(b_lean_obj_arg rg, uint64_t target, uint32_t flags,
+                                                   uint64_t user_data, uint8_t sqe_flags,
+                                                   lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  SQE()
+  io_uring_prep_cancel64(sqe, target, (int)flags);
+  RETURN_ID();
 }
 
 /* ---------- submit / complete ---------- */
@@ -471,10 +634,36 @@ LEAN_EXPORT lean_obj_res lean_io_uring_wait_cqe(b_lean_obj_arg rg, lean_obj_arg 
   for (;;) {
     struct io_uring_cqe *cqe;
     int e = io_uring_wait_cqe(&r->ring, &cqe);
+    if (e == -EINTR) continue;
     if (e < 0) return io_errno(-e);
-    lean_object *res = reap(r, cqe);
+    lean_object *err = NULL;
+    lean_object *res = reap(r, cqe, &err);
     io_uring_cqe_seen(&r->ring, cqe);
+    if (err) return err;
     if (res) return lean_io_result_mk_ok(res);
+  }
+}
+
+// Ring.waitCqeTimeout (ring : @& Ring) (ns : UInt64) : IO (Option Cqe)
+// Blocks for at most `ns` (restarted if interrupted by a signal); none on timeout.
+LEAN_EXPORT lean_obj_res lean_io_uring_wait_cqe_timeout(b_lean_obj_arg rg, uint64_t ns, lean_obj_arg w) {
+  ring_t *r = ring_of(rg);
+  for (;;) {
+    struct io_uring_cqe *cqe;
+    struct __kernel_timespec ts = ns_to_ts(ns);
+    int e = io_uring_wait_cqe_timeout(&r->ring, &cqe, &ts);
+    if (e == -EINTR) continue;
+    if (e == -ETIME) return lean_io_result_mk_ok(lean_box(0));
+    if (e < 0) return io_errno(-e);
+    lean_object *err = NULL;
+    lean_object *res = reap(r, cqe, &err);
+    io_uring_cqe_seen(&r->ring, cqe);
+    if (err) return err;
+    if (res) {
+      lean_object *some = lean_alloc_ctor(1, 1, 0);
+      lean_ctor_set(some, 0, res);
+      return lean_io_result_mk_ok(some);
+    }
   }
 }
 
@@ -486,8 +675,10 @@ LEAN_EXPORT lean_obj_res lean_io_uring_peek_cqe(b_lean_obj_arg rg, lean_obj_arg 
     int e = io_uring_peek_cqe(&r->ring, &cqe);
     if (e == -EAGAIN) return lean_io_result_mk_ok(lean_box(0));
     if (e < 0) return io_errno(-e);
-    lean_object *res = reap(r, cqe);
+    lean_object *err = NULL;
+    lean_object *res = reap(r, cqe, &err);
     io_uring_cqe_seen(&r->ring, cqe);
+    if (err) return err;
     if (res) {
       lean_object *some = lean_alloc_ctor(1, 1, 0);
       lean_ctor_set(some, 0, res);
@@ -498,7 +689,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_peek_cqe(b_lean_obj_arg rg, lean_obj_arg 
 
 // Ring.inflight (ring : @& Ring) : IO USize -- ops prepared but not yet reaped
 LEAN_EXPORT lean_obj_res lean_io_uring_inflight(b_lean_obj_arg rg, lean_obj_arg w) {
-  return lean_io_result_mk_ok(lean_box_usize(ring_of(rg)->inflight));
+  return lean_io_result_mk_ok(lean_box_usize(ring_of(rg)->ops.len));
 }
 
 // Cqe.check helper: res < 0 → IO error from errno, else the result.
