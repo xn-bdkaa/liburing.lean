@@ -53,6 +53,8 @@ structure Property where
   /-- Generate a case of the given size: a description for failure reports
   and the check itself, which throws on failure. -/
   gen : Env → (size : Nat) → Gen (String × IO Unit)
+  /-- `some reason` to skip the property, e.g. an opcode the kernel lacks. -/
+  skip? : Env → IO (Option String) := fun _ => pure none
 
 def maxSize : Nat := 100
 
@@ -64,6 +66,9 @@ def showBytes (b : ByteArray) : String :=
 
 def runProperty (env : Env) (p : Property) (iters baseSeed : Nat) (fixedSize : Option Nat) :
     IO Bool := do
+  if let some why ← p.skip? env then
+    IO.println s!"- {p.name}: skipped ({why})"
+    return true
   for i in [0:iters] do
     let seed := baseSeed + i
     let size := fixedSize.getD (1 + i * (maxSize - 1) / max 1 (iters - 1))
@@ -663,11 +668,225 @@ def waitTimeout : Property where
       expect (r.map (·.opId) == some id) s!"got {repr r}"
       expect (dt < 1000000000) s!"took {dt} ns")
 
+/-! ### Sockets -/
+
+def econnrefused : Int32 := -111
+def eaddrinuse : Int32 := -98
+
+/-- Skip unless the kernel has `IORING_OP_BIND` and `IORING_OP_LISTEN` (Linux 6.11+). -/
+def needsBindListen (env : Env) : IO (Option String) := do
+  if (← env.ring.opSupported Opcode.bind) && (← env.ring.opSupported Opcode.listen) then
+    return none
+  return some "kernel lacks IORING_OP_BIND/LISTEN (Linux < 6.11)"
+
+/-- Run one op to completion and return its checked result. -/
+def run (env : Env) (op : IO OpId) : IO UInt32 := do
+  discard op
+  (← env.ring.run1).check
+
+/-- Run `k`, then close every fd it registered, ignoring close errors. -/
+def withFds (env : Env) (k : IO.Ref (Array Int32) → IO Unit) : IO Unit := do
+  let fds ← IO.mkRef #[]
+  try k fds finally
+    for fd in ← fds.get do
+      discard <| env.ring.prepClose fd 0
+      discard env.ring.run1
+
+def newSocket (env : Env) (fds : IO.Ref (Array Int32)) (family : UInt32) : IO Int32 := do
+  let fd := (← run env (env.ring.prepSocket family (SockType.stream ||| SockType.cloexec) 0 0)).toInt32
+  fds.modify (·.push fd)
+  return fd
+
+def unixPath (env : Env) (name : String) : IO String := do
+  let p := env.dir / name
+  if ← p.pathExists then IO.FS.removeFile p
+  return p.toString
+
+def listenOn (env : Env) (fds : IO.Ref (Array Int32)) (addr : SockAddr) : IO Int32 := do
+  let family := match addr with
+    | .inet .. => AddressFamily.inet | .inet6 .. => AddressFamily.inet6 | .unix _ => AddressFamily.unix
+  let fd ← newSocket env fds family
+  discard <| run env (env.ring.prepBind fd addr 0)
+  discard <| run env (env.ring.prepListen fd 16 0)
+  return fd
+
+/-- Listen on 127.0.0.1 at a random high port, retrying if it is taken. -/
+def listenTcp (env : Env) (fds : IO.Ref (Array Int32)) (port0 : Nat) : IO (Int32 × SockAddr) := do
+  for i in [0:20] do
+    let addr := SockAddr.inet SockAddr.loopback (20000 + (port0 + 7919 * i) % 40000).toUInt16
+    let fd ← newSocket env fds AddressFamily.inet
+    discard <| env.ring.prepBind fd addr 0
+    let c ← env.ring.run1
+    if c.res == eaddrinuse then continue
+    discard c.check
+    discard <| run env (env.ring.prepListen fd 16 0)
+    return (fd, addr)
+  throw <| IO.userError "no free port"
+
+/-- Connect a new client to `lfd`/`addr` while accepting on `lfd` concurrently.
+Returns (client fd, server-side fd, peer address seen by accept). -/
+def connectPair (env : Env) (fds : IO.Ref (Array Int32)) (lfd : Int32) (addr : SockAddr) :
+    IO (Int32 × Int32 × Option SockAddr) := do
+  let family := match addr with
+    | .inet .. => AddressFamily.inet | .inet6 .. => AddressFamily.inet6 | .unix _ => AddressFamily.unix
+  let cfd ← newSocket env fds family
+  let acc ← env.ring.prepAccept lfd SockType.cloexec true 0
+  discard <| env.ring.prepConnect cfd addr 0
+  let mut sfd : Int32 := -1
+  let mut peer := none
+  for c in ← submitReap env.ring 2 do
+    let r ← c.check
+    if c.opId == acc then
+      sfd := r.toInt32
+      fds.modify (·.push sfd)
+      peer := c.buffer?.bind SockAddr.ofBytes?
+  return (cfd, sfd, peer)
+
+/-- Send all of `data`, looping over short sends. -/
+def sendAll (env : Env) (fd : Int32) (data : ByteArray) : IO Unit := do
+  let mut off := 0
+  while off < data.size do
+    let n ← run env (env.ring.prepSend fd (data.extract off data.size) MsgFlags.nosignal 0)
+    expect (n > 0) "send made no progress"
+    off := off + n.toNat
+
+/-- Receive exactly `n` bytes, looping over short receives. -/
+def recvExactly (env : Env) (fd : Int32) (n : Nat) : IO ByteArray := do
+  let mut out := ByteArray.empty
+  while out.size < n do
+    discard <| env.ring.prepRecv fd .empty (n - out.size).toUInt32 0 0
+    let c ← env.ring.run1
+    let k ← c.check
+    if k == 0 then throw <| IO.userError s!"EOF after {out.size} of {n} bytes"
+    out := out ++ c.buffer?.getD .empty
+  return out
+
+def genSockAddr : Gen SockAddr := do
+  match ← Gen.nat 0 3 with
+  | 0 => return .inet (← Gen.nat 0 (2^32 - 1)).toUInt32 (← Gen.nat 0 65535).toUInt16
+  | 1 =>
+    let addr ← Gen.bytes 16
+    let port := (← Gen.nat 0 65535).toUInt16
+    let flow := (← Gen.nat 0 (2^32 - 1)).toUInt32
+    let scope := (← Gen.nat 0 (2^32 - 1)).toUInt32
+    return .inet6 addr port flow scope
+  | k =>
+    let mut path := if k == 3 then "\x00" else ""
+    for _ in [0:← Gen.nat 0 100] do path := path.push (Char.ofNat (← Gen.nat 97 122))
+    return .unix path
+
+/-- Socket addresses survive encode → decode → encode, and IPv4 matches the
+kernel's `sockaddr_in` layout byte for byte. -/
+def sockaddrCodec : Property where
+  name := "sockaddr-codec"
+  gen _ _ := do
+    let a ← genSockAddr
+    return (s!"{a.toBytes.toList}", do
+      let b := a.toBytes
+      let some a' := SockAddr.ofBytes? b | throw <| IO.userError "decode failed"
+      expect (a'.toBytes.data == b.data) s!"re-encoded as {a'.toBytes.toList}"
+      let known := (SockAddr.inet 0x7f000001 8080).toBytes.toList
+      expect (known == [2, 0, 0x1f, 0x90, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]) s!"{known}")
+
+/-- Random chunks sent each way over a connected Unix stream socket arrive
+intact and in order; after the client shuts down writing, the server reads EOF. -/
+def socketStream : Property where
+  name := "socket-stream"
+  skip? := needsBindListen
+  gen env size := do
+    let mut up := #[]
+    for _ in [0:← Gen.nat 1 6] do up := up.push (← Gen.bytes (← Gen.nat 1 (size * 64)))
+    let mut down := #[]
+    for _ in [0:← Gen.nat 1 6] do down := down.push (← Gen.bytes (← Gen.nat 1 (size * 64)))
+    return (s!"up {up.map (·.size)} down {down.map (·.size)}", withFds env fun fds => do
+      let addr := SockAddr.unix (← unixPath env "stream.sock")
+      let lfd ← listenOn env fds addr
+      let (cfd, sfd, _) ← connectPair env fds lfd addr
+      for d in up do sendAll env cfd d
+      let got ← recvExactly env sfd (concatAll up).size
+      expect (got.data == (concatAll up).data) "client → server bytes differ"
+      for d in down do sendAll env sfd d
+      let got ← recvExactly env cfd (concatAll down).size
+      expect (got.data == (concatAll down).data) "server → client bytes differ"
+      discard <| run env (env.ring.prepShutdown cfd ShutdownHow.wr 0)
+      discard <| env.ring.prepRecv sfd .empty 16 0 0
+      let c ← env.ring.run1
+      expect (c.res == 0) s!"recv after peer shutdown: res {c.res}")
+
+/-- `accept` reports the peer's address: the client's ephemeral 127.0.0.1
+port over TCP, an unnamed address over Unix sockets. -/
+def acceptPeer : Property where
+  name := "accept-peer"
+  skip? := needsBindListen
+  gen env _ := do
+    let tcp ← Gen.bool
+    let port0 ← Gen.nat 0 40000
+    return (if tcp then s!"tcp, port seed {port0}" else "unix", withFds env fun fds => do
+      let (lfd, addr) ← if tcp then listenTcp env fds port0 else do
+          let a := SockAddr.unix (← unixPath env "peer.sock")
+          pure (← listenOn env fds a, a)
+      let (_, _, peer) ← connectPair env fds lfd addr
+      match tcp, peer with
+      | true, some (.inet a p) =>
+        expect (a == SockAddr.loopback && p != 0) s!"peer {a}:{p}"
+      | false, some (.unix "") => pure ()
+      | _, some p => throw <| IO.userError s!"unexpected peer {p.toBytes.toList}"
+      | _, none => throw <| IO.userError "no peer address")
+
+/-- A multishot accept yields one flagged-`more` completion per connection,
+and ends with a final `-ECANCELED` completion when cancelled. -/
+def multishotAccept : Property where
+  name := "multishot-accept"
+  skip? := needsBindListen
+  gen env _ := do
+    let k ← Gen.nat 1 6
+    return (s!"{k} clients", withFds env fun fds => do
+      let addr := SockAddr.unix (← unixPath env "multi.sock")
+      let lfd ← listenOn env fds addr
+      -- create clients first: `run1` (used by newSocket) assumes nothing else is in flight
+      let mut clients := #[]
+      for _ in [0:k] do clients := clients.push (← newSocket env fds AddressFamily.unix)
+      let ms ← env.ring.prepMultishotAccept lfd SockType.cloexec 0
+      discard env.ring.submit
+      for h : i in [0:clients.size] do
+        discard <| env.ring.prepConnect clients[i] addr (100 + i).toUInt64
+      let mut accepted := 0
+      for c in ← submitReap env.ring (2 * k) do
+        if c.opId == ms then
+          let fd ← c.check
+          fds.modify (·.push fd.toInt32)
+          expect (c.flags &&& CqeFlags.more != 0) "accept completion without `more`"
+          accepted := accepted + 1
+        else discard c.check
+      expect (accepted == k) s!"accepted {accepted} of {k}"
+      let cancel ← env.ring.prepCancel ms 0 0
+      for c in ← submitReap env.ring 2 do
+        if c.opId == cancel then expect (c.res == 0) s!"cancel res {c.res}"
+        else
+          expect (c.opId == ms && c.res == ecanceled) s!"final completion {repr c}"
+          expect (c.flags &&& CqeFlags.more == 0) "final completion still flagged `more`"
+      expect ((← env.ring.inflight) == 0) s!"inflight {← env.ring.inflight}")
+
+/-- Connecting to a missing path fails with `-ENOENT`, and to a path that is
+not a listening socket with `-ECONNREFUSED`. -/
+def connectErrors : Property where
+  name := "connect-errors"
+  gen env _ := do
+    let missing ← Gen.bool
+    return (if missing then "missing path" else "regular file", withFds env fun fds => do
+      let path ← unixPath env "notasocket"
+      unless missing do IO.FS.writeFile path ""
+      let fd ← newSocket env fds AddressFamily.unix
+      discard <| env.ring.prepConnect fd (.unix path) 0
+      let c ← env.ring.run1
+      expect (c.res == (if missing then enoent else econnrefused)) s!"res {c.res}")
+
 def allProperties : List Property :=
   [roundtrip, model, accounting, sharedBufferUnchanged, badFd, dropPending,
    vectored, readvMismatch, linkOrder, linkFailure, chainOverflow, badSqeFlags,
    fileMeta, statxMissing, timeoutFires, timeoutCount, linkTimeout, cancelPending,
-   cancelUnknown, timeoutRemoveUpdate, waitTimeout]
+   cancelUnknown, timeoutRemoveUpdate, waitTimeout, sockaddrCodec, socketStream, acceptPeer,
+   multishotAccept, connectErrors]
 
 /-! ## Driver -/
 

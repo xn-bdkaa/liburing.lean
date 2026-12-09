@@ -29,6 +29,19 @@
 #include <lean/lean.h>
 #include <liburing.h>
 
+// Lean's `SockAddr` encoding writes sa_family in host byte order assuming
+// little-endian, and its `Opcode` constants mirror enum io_uring_op.
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian host");
+_Static_assert(IORING_OP_NOP == 0 && IORING_OP_READV == 1 && IORING_OP_WRITEV == 2 &&
+               IORING_OP_FSYNC == 3 && IORING_OP_TIMEOUT == 11 && IORING_OP_TIMEOUT_REMOVE == 12 &&
+               IORING_OP_ACCEPT == 13 && IORING_OP_ASYNC_CANCEL == 14 &&
+               IORING_OP_LINK_TIMEOUT == 15 && IORING_OP_CONNECT == 16 &&
+               IORING_OP_FALLOCATE == 17 && IORING_OP_OPENAT == 18 && IORING_OP_CLOSE == 19 &&
+               IORING_OP_STATX == 21 && IORING_OP_READ == 22 && IORING_OP_WRITE == 23 &&
+               IORING_OP_SEND == 26 && IORING_OP_RECV == 27 && IORING_OP_SHUTDOWN == 34 &&
+               IORING_OP_SOCKET == 45 && IORING_OP_BIND == 56 && IORING_OP_LISTEN == 57,
+               "Opcode constants in IoUring/Raw.lean");
+
 // Lean's `Statx.ofBytes?` decodes `struct statx` at these offsets.
 _Static_assert(sizeof(struct statx) == 256, "statx size");
 _Static_assert(offsetof(struct statx, stx_mode) == 28, "statx layout");
@@ -46,6 +59,7 @@ enum {
   OP_READV,   // obj: Array ByteArray, res distributed over iov lengths
   OP_WRITEV,  // obj: Array ByteArray, returned unchanged
   OP_STATX,   // obj: ByteArray holding a struct statx, size := sizeof on success
+  OP_ACCEPT,  // obj: ByteArray holding the peer's sockaddr, size := addrlen on success
 };
 
 typedef struct {
@@ -57,6 +71,7 @@ typedef struct {
   struct iovec *iov;   // owned; for vectored ops
   unsigned niov;
   struct __kernel_timespec ts;  // for timeout ops
+  socklen_t addrlen;   // for accept: in/out length of the peer address buffer
 } op_t;
 
 // Open-addressing hash table id -> op_t*, linear probing, key 0 = empty.
@@ -302,6 +317,12 @@ static lean_object *take_buffers(op_t *op, int32_t res) {
     return array1(obj);
   case OP_STATX:
     if (res == 0) lean_sarray_set_size(obj, sizeof(struct statx));
+    return array1(obj);
+  case OP_ACCEPT:
+    if (res >= 0) {
+      size_t cap = lean_sarray_capacity(obj);
+      lean_sarray_set_size(obj, op->addrlen < cap ? op->addrlen : cap);
+    }
     return array1(obj);
   case OP_WRITE:
     return array1(obj);
@@ -606,6 +627,128 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_cancel(b_lean_obj_arg rg, uint64_t t
   SQE()
   io_uring_prep_cancel64(sqe, target, (int)flags);
   RETURN_ID();
+}
+
+/* ---------- sockets ---------- */
+
+// Ring.prepSocket (ring : @& Ring) (domain type protocol : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_socket(b_lean_obj_arg rg, uint32_t domain, uint32_t type,
+                                                   uint32_t protocol, uint64_t user_data,
+                                                   uint8_t sqe_flags, lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  SQE()
+  io_uring_prep_socket(sqe, (int)domain, (int)type, (int)protocol, 0);
+  RETURN_ID();
+}
+
+// Ring.prepConnect / prepBind (ring : @& Ring) (fd : Int32) (addr : ByteArray)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+// `addr` is an encoded sockaddr (see `SockAddr.toBytes`), kept alive in flight.
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_connect(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg addr,
+                                                    uint64_t user_data, uint8_t sqe_flags,
+                                                    lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, addr)
+  SQE()
+  io_uring_prep_connect(sqe, (int32_t)fd, (const struct sockaddr *)lean_sarray_cptr(addr),
+                        (socklen_t)lean_sarray_size(addr));
+  RETURN_ID();
+}
+
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_bind(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg addr,
+                                                 uint64_t user_data, uint8_t sqe_flags,
+                                                 lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, addr)
+  SQE()
+  io_uring_prep_bind(sqe, (int32_t)fd, (const struct sockaddr *)lean_sarray_cptr(addr),
+                     (socklen_t)lean_sarray_size(addr));
+  RETURN_ID();
+}
+
+// Ring.prepListen (ring : @& Ring) (fd : Int32) (backlog : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_listen(b_lean_obj_arg rg, uint32_t fd, uint32_t backlog,
+                                                   uint64_t user_data, uint8_t sqe_flags,
+                                                   lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  SQE()
+  io_uring_prep_listen(sqe, (int32_t)fd, (int)backlog);
+  RETURN_ID();
+}
+
+// Ring.prepAccept (ring : @& Ring) (fd : Int32) (flags : UInt32) (wantPeer : UInt8)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+// With wantPeer, the completion returns the peer's encoded sockaddr as its buffer.
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_accept(b_lean_obj_arg rg, uint32_t fd, uint32_t flags,
+                                                   uint8_t want_peer, uint64_t user_data,
+                                                   uint8_t sqe_flags, lean_obj_arg w) {
+  lean_object *buf = want_peer ? lean_alloc_sarray(1, 0, sizeof(struct sockaddr_storage)) : NULL;
+  BEGIN(want_peer ? OP_ACCEPT : OP_PLAIN, buf, NULL)
+  op->addrlen = sizeof(struct sockaddr_storage);
+  SQE()
+  io_uring_prep_accept(sqe, (int32_t)fd,
+                       want_peer ? (struct sockaddr *)lean_sarray_cptr(buf) : NULL,
+                       want_peer ? &op->addrlen : NULL, (int)flags);
+  RETURN_ID();
+}
+
+// Ring.prepMultishotAccept (ring : @& Ring) (fd : Int32) (flags : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+// One CQE per accepted connection, with IORING_CQE_F_MORE while it stays armed.
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_multishot_accept(b_lean_obj_arg rg, uint32_t fd,
+                                                             uint32_t flags, uint64_t user_data,
+                                                             uint8_t sqe_flags, lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  SQE()
+  io_uring_prep_multishot_accept(sqe, (int32_t)fd, NULL, NULL, (int)flags);
+  RETURN_ID();
+}
+
+// Ring.prepSend (ring : @& Ring) (fd : Int32) (buf : ByteArray) (flags : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_send(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg buf,
+                                                 uint32_t flags, uint64_t user_data,
+                                                 uint8_t sqe_flags, lean_obj_arg w) {
+  BEGIN(OP_WRITE, buf, NULL)
+  SQE()
+  io_uring_prep_send(sqe, (int32_t)fd, lean_sarray_cptr(buf), lean_sarray_size(buf), (int)flags);
+  RETURN_ID();
+}
+
+// Ring.prepRecv (ring : @& Ring) (fd : Int32) (buf : ByteArray) (nbytes : UInt32) (flags : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+// Buffer handling as for prepRead.
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_recv(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg buf,
+                                                 uint32_t nbytes, uint32_t flags,
+                                                 uint64_t user_data, uint8_t sqe_flags,
+                                                 lean_obj_arg w) {
+  buf = read_buf(buf, nbytes);
+  BEGIN(OP_READ, buf, NULL)
+  SQE()
+  io_uring_prep_recv(sqe, (int32_t)fd, lean_sarray_cptr(buf), nbytes, (int)flags);
+  RETURN_ID();
+}
+
+// Ring.prepShutdown (ring : @& Ring) (fd : Int32) (how : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_shutdown(b_lean_obj_arg rg, uint32_t fd, uint32_t how,
+                                                     uint64_t user_data, uint8_t sqe_flags,
+                                                     lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  SQE()
+  io_uring_prep_shutdown(sqe, (int32_t)fd, (int)how);
+  RETURN_ID();
+}
+
+/* ---------- probing ---------- */
+
+// Ring.opSupported (ring : @& Ring) (opcode : UInt8) : IO Bool
+LEAN_EXPORT lean_obj_res lean_io_uring_op_supported(b_lean_obj_arg rg, uint8_t opcode, lean_obj_arg w) {
+  struct io_uring_probe *probe = io_uring_get_probe_ring(&ring_of(rg)->ring);
+  if (!probe) return io_errno(ENOMEM);
+  int ok = io_uring_opcode_supported(probe, opcode);
+  io_uring_free_probe(probe);
+  return lean_io_result_mk_ok(lean_box(ok ? 1 : 0));
 }
 
 /* ---------- submit / complete ---------- */

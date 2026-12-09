@@ -224,6 +224,136 @@ def ofBytes? (b : ByteArray) : Option Statx :=
 
 end Statx
 
+/-! ## Sockets -/
+
+/-! Address families (`AF_*`). -/
+namespace AddressFamily
+def unix  : UInt32 := 1
+def inet  : UInt32 := 2
+def inet6 : UInt32 := 10
+end AddressFamily
+
+/-! Socket types (`SOCK_*`); `nonblock` and `cloexec` may be or-ed into the type. -/
+namespace SockType
+def stream    : UInt32 := 1
+def dgram     : UInt32 := 2
+def seqpacket : UInt32 := 5
+def nonblock  : UInt32 := 0o4000
+def cloexec   : UInt32 := 0o2000000
+end SockType
+
+/-! `send`/`recv` flags (`MSG_*`). -/
+namespace MsgFlags
+def peek     : UInt32 := 0x02
+def dontwait : UInt32 := 0x40
+def waitall  : UInt32 := 0x100
+def nosignal : UInt32 := 0x4000
+end MsgFlags
+
+/-! `shutdown` modes. -/
+namespace ShutdownHow
+def rd   : UInt32 := 0
+def wr   : UInt32 := 1
+def rdwr : UInt32 := 2
+end ShutdownHow
+
+/-! CQE flags (`IORING_CQE_F_*`) found in `Cqe.flags`. -/
+namespace CqeFlags
+/-- More completions will follow for this op (multishot). -/
+def more         : UInt32 := 0x02
+/-- After a socket receive: more data is waiting on the socket. -/
+def sockNonempty : UInt32 := 0x04
+end CqeFlags
+
+/-! Opcodes (`IORING_OP_*`) of the operations bound here, for `Ring.opSupported`.
+The C shim statically asserts these values. -/
+namespace Opcode
+def nop : UInt8 := 0
+def readv : UInt8 := 1
+def writev : UInt8 := 2
+def fsync : UInt8 := 3
+def timeout : UInt8 := 11
+def timeoutRemove : UInt8 := 12
+def accept : UInt8 := 13
+def asyncCancel : UInt8 := 14
+def linkTimeout : UInt8 := 15
+def connect : UInt8 := 16
+def fallocate : UInt8 := 17
+def openat : UInt8 := 18
+def close : UInt8 := 19
+def statx : UInt8 := 21
+def read : UInt8 := 22
+def write : UInt8 := 23
+def send : UInt8 := 26
+def recv : UInt8 := 27
+def shutdown : UInt8 := 34
+def socket : UInt8 := 45
+/-- Linux 6.11+. -/
+def bind : UInt8 := 56
+/-- Linux 6.11+. -/
+def listen : UInt8 := 57
+end Opcode
+
+/--
+A socket address. Encoded to and decoded from the kernel's `struct sockaddr_*`
+layouts by `toBytes` / `ofBytes?` (little-endian hosts; the C shim asserts it).
+IPv4 addresses are host-order `UInt32`s, e.g. `0x7f000001` for 127.0.0.1.
+-/
+inductive SockAddr where
+  | inet (addr : UInt32) (port : UInt16)
+  | inet6 (addr : ByteArray) (port : UInt16) (flowinfo : UInt32 := 0) (scopeId : UInt32 := 0)
+  /-- A path; one starting with `'\x00'` is an abstract socket name.
+  The empty path is an unnamed socket (e.g. an unbound client's peer address). -/
+  | unix (path : String)
+  deriving Inhabited
+
+namespace SockAddr
+
+private def be16 (v : UInt16) : List UInt8 := [(v >>> 8).toUInt8, v.toUInt8]
+private def be32 (v : UInt32) : List UInt8 :=
+  [(v >>> 24).toUInt8, (v >>> 16).toUInt8, (v >>> 8).toUInt8, v.toUInt8]
+private def le32 (v : UInt32) : List UInt8 := (be32 v).reverse
+
+def loopback : UInt32 := 0x7f000001
+
+/-- Encode as a `struct sockaddr_in` / `sockaddr_in6` / `sockaddr_un`. -/
+def toBytes : SockAddr → ByteArray
+  | .inet a p => ⟨#[2, 0] ++ (be16 p ++ be32 a ++ List.replicate 8 0).toArray⟩
+  | .inet6 a p fl sc =>
+    let addr := (a.toList ++ List.replicate 16 0).take 16
+    ⟨#[10, 0] ++ (be16 p ++ be32 fl ++ addr ++ le32 sc).toArray⟩
+  | .unix path =>
+    let b := path.toUTF8
+    let nul := if path.isEmpty || path.front == '\x00' then [] else [0]
+    ⟨#[1, 0] ++ b.data ++ nul.toArray⟩
+
+private def get (b : ByteArray) (i : Nat) : UInt32 := (b.get! i).toUInt32
+private def rd16 (b : ByteArray) (i : Nat) : UInt16 := ((get b i <<< 8) ||| get b (i + 1)).toUInt16
+private def rd32 (b : ByteArray) (i : Nat) : UInt32 :=
+  (get b i <<< 24) ||| (get b (i + 1) <<< 16) ||| (get b (i + 2) <<< 8) ||| get b (i + 3)
+
+-- sin6_scope_id is in host (little-endian) order
+private def rdLe32 (b : ByteArray) (i : Nat) : UInt32 :=
+  get b i ||| (get b (i + 1) <<< 8) ||| (get b (i + 2) <<< 16) ||| (get b (i + 3) <<< 24)
+
+/-- Decode an encoded sockaddr, e.g. the peer address returned by `prepAccept`. -/
+def ofBytes? (b : ByteArray) : Option SockAddr :=
+  if b.size < 2 then none else
+  match b.get! 0, b.get! 1 with
+  | 2, 0 => if b.size < 8 then none else some (.inet (rd32 b 4) (rd16 b 2))
+  | 10, 0 =>
+    if b.size < 28 then none
+    else some (.inet6 (b.extract 8 24) (rd16 b 2) (rd32 b 4) (rdLe32 b 24))
+  | 1, 0 =>
+    let raw := b.extract 2 b.size
+    -- pathname sockets are NUL-terminated; abstract names (leading NUL) are not
+    let raw := if raw.size > 0 && raw.get! 0 != 0 then
+        raw.extract 0 ((raw.toList.findIdx? (· == 0)).getD raw.size) else raw
+    (String.fromUTF8? raw).map .unix
+  | _, _ => none
+
+end SockAddr
+
 /-! ## Ring -/
 
 private opaque RingPointed : NonemptyType
@@ -347,6 +477,72 @@ interrupted. With `CancelFlags.all`, `res` is the number cancelled.
 opaque prepCancel (ring : @& Ring) (target : OpId) (flags : UInt32 := 0)
   (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
+/-- Queue `socket(domain, type, protocol)`. `Cqe.res` is the new fd. -/
+@[extern "lean_io_uring_prep_socket"]
+opaque prepSocket (ring : @& Ring) (domain type : UInt32) (protocol : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+@[extern "lean_io_uring_prep_connect"]
+private opaque prepConnectBytes (ring : @& Ring) (fd : Int32) (addr : ByteArray)
+  (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+
+/-- Queue `connect(fd, addr)`. -/
+def prepConnect (ring : Ring) (fd : Int32) (addr : SockAddr) (userData : UInt64)
+    (sqeFlags : UInt8 := 0) : IO OpId :=
+  prepConnectBytes ring fd addr.toBytes userData sqeFlags
+
+@[extern "lean_io_uring_prep_bind"]
+private opaque prepBindBytes (ring : @& Ring) (fd : Int32) (addr : ByteArray)
+  (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+
+/-- Queue `bind(fd, addr)`. Linux 6.11+ (`Opcode.bind`). -/
+def prepBind (ring : Ring) (fd : Int32) (addr : SockAddr) (userData : UInt64)
+    (sqeFlags : UInt8 := 0) : IO OpId :=
+  prepBindBytes ring fd addr.toBytes userData sqeFlags
+
+/-- Queue `listen(fd, backlog)`. Linux 6.11+ (`Opcode.listen`). -/
+@[extern "lean_io_uring_prep_listen"]
+opaque prepListen (ring : @& Ring) (fd : Int32) (backlog : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/--
+Queue `accept4(fd, …, flags)` (`flags`: `SockType.nonblock`/`cloexec`).
+`Cqe.res` is the connection's fd. With `wantPeer`, the completion's buffer
+holds the peer's address; decode it with `SockAddr.ofBytes?`.
+-/
+@[extern "lean_io_uring_prep_accept"]
+opaque prepAccept (ring : @& Ring) (fd : Int32) (flags : UInt32 := 0) (wantPeer : Bool := false)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/--
+Queue a multishot accept: one completion per connection (`res` = its fd),
+flagged `CqeFlags.more` while the op stays armed. It ends with a completion
+without `more` — on error, or after `prepCancel`.
+-/
+@[extern "lean_io_uring_prep_multishot_accept"]
+opaque prepMultishotAccept (ring : @& Ring) (fd : Int32) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `send(fd, buf, flags)`. `Cqe.res` is the number of bytes sent. -/
+@[extern "lean_io_uring_prep_send"]
+opaque prepSend (ring : @& Ring) (fd : Int32) (buf : ByteArray) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `recv(fd, …, nbytes, flags)`; buffer handling as for `prepRead`.
+`res = 0` means the peer closed its end. -/
+@[extern "lean_io_uring_prep_recv"]
+opaque prepRecv (ring : @& Ring) (fd : Int32) (buf : ByteArray) (nbytes : UInt32)
+  (flags : UInt32 := 0) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `shutdown(fd, how)` (`ShutdownHow`). -/
+@[extern "lean_io_uring_prep_shutdown"]
+opaque prepShutdown (ring : @& Ring) (fd : Int32) (how : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Whether the running kernel supports `opcode` (`Opcode.*`). -/
+@[extern "lean_io_uring_op_supported"]
+opaque opSupported (ring : @& Ring) (opcode : UInt8) : IO Bool
+
 /-- `io_uring_submit`: returns the number of SQEs submitted. -/
 @[extern "lean_io_uring_submit"]
 opaque submit (ring : @& Ring) : IO UInt32
@@ -371,7 +567,8 @@ opaque peekCqe (ring : @& Ring) : IO (Option Cqe)
 @[extern "lean_io_uring_inflight"]
 opaque inflight (ring : @& Ring) : IO USize
 
-/-- Submit and wait for a single completion. Convenience for one-op-at-a-time use. -/
+/-- Submit and return the next completion. Only for one-op-at-a-time use:
+if other ops are in flight, the completion returned may belong to one of them. -/
 def run1 (ring : Ring) : IO Cqe := do
   discard <| ring.submitAndWait 1
   ring.waitCqe
