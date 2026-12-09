@@ -1,7 +1,8 @@
 import Lake
 open System Lake DSL
 
-package «io_uring-lean4»
+package «io_uring-lean4» where
+  testDriver := "tests"
 
 /-! ## Vendored liburing (git submodule at `vendor/liburing`) -/
 
@@ -68,3 +69,7 @@ lean_lib IoUring where
 @[default_target]
 lean_exe «io_uring-lean4» where
   root := `Main
+
+/-- Property tests: `lake test` (see `Tests.lean`). -/
+lean_exe tests where
+  root := `Tests

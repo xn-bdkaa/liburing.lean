@@ -1,6 +1,6 @@
 import IoUring
 
-open IoUring
+open IoUring.Raw
 
 def expect (cond : Bool) (msg : String) : IO Unit :=
   unless cond do throw <| IO.userError s!"assertion failed: {msg}"
