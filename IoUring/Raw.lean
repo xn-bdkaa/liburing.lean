@@ -61,8 +61,11 @@ def ioHardlink : UInt8 := 0x08
 def async      : UInt8 := 0x10
 end SqeFlags
 
-/-! Common `open(2)` flags (values shared by Linux x86-64 and aarch64). -/
+/-! `open(2)` flags. The first group has the same values on every supported
+architecture (the C shim asserts them); the rest differ between x86-64 and
+aarch64, so their values come from the C headers at run time. -/
 namespace OpenFlags
+@[extern "lean_io_uring_open_flag"] private opaque cFlag (which : UInt8) : UInt32
 def rdonly   : UInt32 := 0o0
 def wronly   : UInt32 := 0o1
 def rdwr     : UInt32 := 0o2
@@ -72,11 +75,93 @@ def trunc    : UInt32 := 0o1000
 def append   : UInt32 := 0o2000
 def nonblock : UInt32 := 0o4000
 def cloexec  : UInt32 := 0o2000000
+def directory : UInt32 := cFlag 0
+def nofollow  : UInt32 := cFlag 1
+def direct    : UInt32 := cFlag 2
+def path      : UInt32 := cFlag 3
+/-- `O_TMPFILE` (includes `O_DIRECTORY`): an unnamed file in the given directory. -/
+def tmpfile   : UInt32 := cFlag 4
+def noatime   : UInt32 := cFlag 5
+def sync      : UInt32 := cFlag 6
+def dsync     : UInt32 := cFlag 7
 end OpenFlags
+
+/-- `openat2` arguments (`struct open_how`). -/
+structure OpenHow where
+  flags : UInt64 := 0
+  mode : UInt64 := 0
+  /-- `ResolveFlags` restricting path resolution. -/
+  resolve : UInt64 := 0
+  deriving Repr, Inhabited
+
+/-! `RESOLVE_*` flags for `OpenHow.resolve`. -/
+namespace ResolveFlags
+def noXdev       : UInt64 := 0x01
+def noMagiclinks : UInt64 := 0x02
+def noSymlinks   : UInt64 := 0x04
+/-- Fail (`-EXDEV`) if resolution would leave the starting directory. -/
+def beneath      : UInt64 := 0x08
+/-- Treat the starting directory as `/`. -/
+def inRoot       : UInt64 := 0x10
+end ResolveFlags
+
+/-! `RENAME_*` flags for `prepRenameat`. -/
+namespace RenameFlags
+def noreplace : UInt32 := 1
+def exchange  : UInt32 := 2
+end RenameFlags
+
+/-! `POSIX_FADV_*` advice for `prepFadvise`. -/
+namespace FadviseAdvice
+def normal     : UInt32 := 0
+def random     : UInt32 := 1
+def sequential : UInt32 := 2
+def willneed   : UInt32 := 3
+def dontneed   : UInt32 := 4
+def noreuse    : UInt32 := 5
+end FadviseAdvice
+
+/-! `SYNC_FILE_RANGE_*` flags for `prepSyncFileRange`. -/
+namespace SyncFileRangeFlags
+def waitBefore : UInt32 := 1
+def write      : UInt32 := 2
+def waitAfter  : UInt32 := 4
+end SyncFileRangeFlags
+
+/-! `SPLICE_F_*` flags for `prepSplice` / `prepTee`. -/
+namespace SpliceFlags
+def move     : UInt32 := 1
+def nonblock : UInt32 := 2
+def more     : UInt32 := 4
+def gift     : UInt32 := 8
+end SpliceFlags
+
+/-! Poll event bits (`POLL*`) for `prepPollAdd` & co.; `Cqe.res` reports the ready ones. -/
+namespace PollMask
+def «in»  : UInt32 := 0x01
+def pri   : UInt32 := 0x02
+def out   : UInt32 := 0x04
+def err   : UInt32 := 0x08
+def hup   : UInt32 := 0x10
+def nval  : UInt32 := 0x20
+def rdhup : UInt32 := 0x2000
+end PollMask
+
+/-! Flags for `prepPollUpdate`. -/
+namespace PollFlags
+/-- Make (or keep) the poll multishot. -/
+def multi : UInt32 := 0x01
+/-- Level-triggered instead of edge-triggered. -/
+def level : UInt32 := 0x08
+end PollFlags
 
 /-! `AT_*` flags for `prepStatx`. -/
 namespace AtFlags
 def symlinkNofollow : UInt32 := 0x100
+/-- `prepUnlinkat`: remove a directory. -/
+def removedir       : UInt32 := 0x200
+/-- `prepLinkat`: follow a symlink in the old path. -/
+def symlinkFollow   : UInt32 := 0x400
 def emptyPath       : UInt32 := 0x1000
 end AtFlags
 
@@ -124,14 +209,32 @@ end CancelFlags
 
 /-! Error numbers that io_uring results commonly carry (negated in `Cqe.res`). -/
 namespace Errno
-def enoent    : Int32 := 2
-def eintr     : Int32 := 4
-def ebadf     : Int32 := 9
-def ebusy     : Int32 := 16
-def einval    : Int32 := 22
-def etime     : Int32 := 62
-def ealready  : Int32 := 114
-def ecanceled : Int32 := 125
+def eperm        : Int32 := 1
+def enoent       : Int32 := 2
+def eintr        : Int32 := 4
+def enxio        : Int32 := 6
+def ebadf        : Int32 := 9
+def eagain       : Int32 := 11
+def eacces       : Int32 := 13
+def ebusy        : Int32 := 16
+def eexist       : Int32 := 17
+def exdev        : Int32 := 18
+def enotdir      : Int32 := 20
+def eisdir       : Int32 := 21
+def einval       : Int32 := 22
+def epipe        : Int32 := 32
+def enotempty    : Int32 := 39
+def etime        : Int32 := 62
+def ebadfd       : Int32 := 77
+def emsgsize     : Int32 := 90
+def eopnotsupp   : Int32 := 95
+def eaddrinuse   : Int32 := 98
+def econnreset   : Int32 := 104
+def enobufs      : Int32 := 105
+def enotconn     : Int32 := 107
+def econnrefused : Int32 := 111
+def ealready     : Int32 := 114
+def ecanceled    : Int32 := 125
 end Errno
 
 /-! ## Completions -/
@@ -256,7 +359,39 @@ def peek     : UInt32 := 0x02
 def dontwait : UInt32 := 0x40
 def waitall  : UInt32 := 0x100
 def nosignal : UInt32 := 0x4000
+/-- In `RecvMsg.flags`: the datagram was longer than the buffer. -/
+def trunc    : UInt32 := 0x20
+/-- In `RecvMsg.flags`: control data was truncated. -/
+def ctrunc   : UInt32 := 0x08
 end MsgFlags
+
+/-! Socket option levels and names for `Sys.setsockopt` / `prepSetsockopt` & co.
+Integer options are 4-byte little-endian values (`SockOpt.ofInt` / `toInt?`). -/
+namespace SockOpt
+def solSocket   : UInt32 := 1
+def ipprotoTcp  : UInt32 := 6
+def ipprotoIpv6 : UInt32 := 41
+def reuseaddr   : UInt32 := 2
+def type        : UInt32 := 3
+def error       : UInt32 := 4
+def sndbuf      : UInt32 := 7
+def rcvbuf      : UInt32 := 8
+def keepalive   : UInt32 := 9
+def reuseport   : UInt32 := 15
+/-- At level `ipprotoTcp`. -/
+def tcpNodelay  : UInt32 := 1
+/-- At level `ipprotoIpv6`. -/
+def ipv6V6only  : UInt32 := 26
+
+def ofInt (v : Int32) : ByteArray :=
+  let u := v.toUInt32
+  ⟨#[u.toUInt8, (u >>> 8).toUInt8, (u >>> 16).toUInt8, (u >>> 24).toUInt8]⟩
+
+def toInt? (b : ByteArray) : Option Int32 :=
+  if b.size < 4 then none else
+  some ((b.get! 0).toUInt32 ||| ((b.get! 1).toUInt32 <<< 8) |||
+        ((b.get! 2).toUInt32 <<< 16) ||| ((b.get! 3).toUInt32 <<< 24)).toInt32
+end SockOpt
 
 /-! `shutdown` modes. -/
 namespace ShutdownHow
@@ -304,6 +439,26 @@ def socket : UInt8 := 45
 def bind : UInt8 := 56
 /-- Linux 6.11+. -/
 def listen : UInt8 := 57
+def pollAdd : UInt8 := 6
+def pollRemove : UInt8 := 7
+def syncFileRange : UInt8 := 8
+def sendmsg : UInt8 := 9
+def recvmsg : UInt8 := 10
+def fadvise : UInt8 := 24
+def openat2 : UInt8 := 28
+def splice : UInt8 := 30
+def tee : UInt8 := 33
+def renameat : UInt8 := 35
+def unlinkat : UInt8 := 36
+def mkdirat : UInt8 := 37
+def symlinkat : UInt8 := 38
+def linkat : UInt8 := 39
+/-- Carries `prepSetsockopt` / `prepGetsockopt` (Linux 6.7+ for those). -/
+def uringCmd : UInt8 := 46
+/-- Linux 6.9+. -/
+def ftruncate : UInt8 := 55
+/-- Recent kernels only. -/
+def pipe : UInt8 := 62
 end Opcode
 
 /--
@@ -365,6 +520,83 @@ def ofBytes? (b : ByteArray) : Option SockAddr :=
   | _, _ => none
 
 end SockAddr
+
+/-! ## Messages (`sendmsg` / `recvmsg`) -/
+
+private def leN (b : ByteArray) (o n : Nat) : Nat :=
+  (List.range n).foldl (fun acc i => acc ||| ((b.get! (o + i)).toNat <<< (8 * i))) 0
+
+private def leBytes (v n : Nat) : List UInt8 :=
+  (List.range n).map fun i => (v >>> (8 * i)).toUInt8
+
+/-- One control message (`struct cmsghdr` + data), e.g. `SCM_RIGHTS` fd passing. -/
+structure Cmsg where
+  level : UInt32
+  type : UInt32
+  data : ByteArray
+  deriving Inhabited
+
+namespace Cmsg
+
+/-- `SCM_RIGHTS`: pass file descriptors over a Unix socket. -/
+def rights (fds : Array Int32) : Cmsg :=
+  { level := SockOpt.solSocket, type := 1,
+    data := ⟨(fds.toList.flatMap fun fd => leBytes fd.toUInt32.toNat 4).toArray⟩ }
+
+/-- The descriptors of an `SCM_RIGHTS` message (they are new fds in this process). -/
+def fds? (c : Cmsg) : Option (Array Int32) :=
+  if c.level == SockOpt.solSocket && c.type == 1 then
+    some ((List.range (c.data.size / 4)).toArray.map fun i => (leN c.data (4 * i) 4).toUInt32.toInt32)
+  else none
+
+private def align8 (n : Nat) : Nat := (n + 7) / 8 * 8
+
+/-- Encode as a control buffer (64-bit `cmsghdr` layout; the C shim asserts it). -/
+def encode (cs : Array Cmsg) : ByteArray :=
+  cs.foldl (init := .empty) fun acc c =>
+    let len := 16 + c.data.size
+    let hdr := leBytes len 8 ++ leBytes c.level.toNat 4 ++ leBytes c.type.toNat 4
+    let pad := List.replicate (align8 len - len) (0 : UInt8)
+    acc ++ ⟨hdr.toArray⟩ ++ c.data ++ ⟨pad.toArray⟩
+
+/-- Decode a control buffer as returned in `RecvMsg.control`. -/
+partial def decode (b : ByteArray) : Array Cmsg := go 0 #[]
+where
+  go (off : Nat) (acc : Array Cmsg) : Array Cmsg :=
+    if off + 16 > b.size then acc else
+    let len := leN b off 8
+    if len < 16 || off + len > b.size then acc else
+    go (off + align8 len) (acc.push
+      { level := (leN b (off + 8) 4).toUInt32, type := (leN b (off + 12) 4).toUInt32,
+        data := b.extract (off + 16) (off + len) })
+
+end Cmsg
+
+/-- A received message, decoded from a `prepRecvMsg` / `prepRecvMsgMultishot`
+completion (`RecvMsg.ofCqe?`). -/
+structure RecvMsg where
+  data : ByteArray
+  /-- The sender's address (datagram sockets); `none` if not reported. -/
+  source : Option SockAddr
+  control : Array Cmsg
+  /-- `MSG_*` flags, e.g. `MsgFlags.trunc`. -/
+  flags : UInt32
+  deriving Inhabited
+
+/-- Decode the buffers of a successful recvmsg completion. -/
+def RecvMsg.ofCqe? (c : Cqe) : Option RecvMsg :=
+  if h : c.buffers.size = 4 then
+    let name := c.buffers[1]
+    some { data := c.buffers[0], source := if name.size == 0 then none else SockAddr.ofBytes? name,
+           control := Cmsg.decode c.buffers[2], flags := (leN c.buffers[3] 0 4).toUInt32 }
+  else none
+
+/-- The two fds of a successful `prepPipe` completion: (read end, write end). -/
+def Cqe.pipeFds? (c : Cqe) : Option (Int32 × Int32) :=
+  match c.buffers[0]? with
+  | some b => if b.size == 8 then some ((leN b 0 4).toUInt32.toInt32, (leN b 4 4).toUInt32.toInt32)
+              else none
+  | none => none
 
 /-- For direct-descriptor ops (`prepOpenatDirect`, …): let the kernel pick a
 free slot in the registered file table; `Cqe.res` is then the slot index. -/
@@ -790,6 +1022,179 @@ while armed. Ends on EOF (`res = 0`), error, an empty pool, or `prepCancel`. -/
 opaque prepRecvMultishot (ring : @& Ring) (fd : Int32) (bgid : UInt16) (flags : UInt32 := 0)
   (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
+/-! ### Polling -/
+
+/-- Queue a one-shot poll for `mask` (`PollMask`) on `fd`; `res` is the ready events. -/
+@[extern "lean_io_uring_prep_poll_add"]
+opaque prepPollAdd (ring : @& Ring) (fd : Int32) (mask : UInt32) (userData : UInt64)
+  (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue a multishot poll: a completion (flagged `CqeFlags.more`) each time `fd`
+becomes ready, until removed, cancelled or an error. -/
+@[extern "lean_io_uring_prep_poll_multishot"]
+opaque prepPollMultishot (ring : @& Ring) (fd : Int32) (mask : UInt32) (userData : UInt64)
+  (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue removal of poll `target`; it completes with `-ECANCELED`. -/
+@[extern "lean_io_uring_prep_poll_remove"]
+opaque prepPollRemove (ring : @& Ring) (target : OpId) (userData : UInt64)
+  (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue a change of poll `target`'s event mask (`flags`: `PollFlags`). Its
+`OpId` stays the same. -/
+@[extern "lean_io_uring_prep_poll_update"]
+opaque prepPollUpdate (ring : @& Ring) (target : OpId) (mask : UInt32) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-! ### Datagrams and messages -/
+
+@[extern "lean_io_uring_prep_sendto"]
+private opaque prepSendToBytes (ring : @& Ring) (fd : Int32) (buf addr : ByteArray) (flags : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+
+/-- Queue `sendto(fd, buf, flags, addr)`; the buffer comes back in `Cqe.buffers`. -/
+def prepSendTo (ring : Ring) (fd : Int32) (buf : ByteArray) (addr : SockAddr)
+    (flags : UInt32 := 0) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId :=
+  prepSendToBytes ring fd buf addr.toBytes flags userData sqeFlags
+
+@[extern "lean_io_uring_prep_sendmsg"]
+private opaque prepSendMsgBytes (ring : @& Ring) (fd : Int32) (buf addr control : ByteArray)
+  (flags : UInt32) (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+
+/-- Queue `sendmsg`: `buf` to `dest` (if given) with control messages (e.g.
+`Cmsg.rights` to pass fds). The buffer comes back in `Cqe.buffers`. -/
+def prepSendMsg (ring : Ring) (fd : Int32) (buf : ByteArray) (dest : Option SockAddr := none)
+    (control : Array Cmsg := #[]) (flags : UInt32 := 0) (userData : UInt64)
+    (sqeFlags : UInt8 := 0) : IO OpId :=
+  prepSendMsgBytes ring fd buf (dest.map (·.toBytes) |>.getD .empty) (Cmsg.encode control) flags
+    userData sqeFlags
+
+/-- Queue `recvmsg` of up to `nbytes` (and up to `controlLen` bytes of control
+data). Decode the completion with `RecvMsg.ofCqe?`; `buf` is reused as in `prepRead`. -/
+@[extern "lean_io_uring_prep_recvmsg"]
+opaque prepRecvMsg (ring : @& Ring) (fd : Int32) (buf : ByteArray) (nbytes : UInt32)
+  (controlLen : UInt32 := 0) (flags : UInt32 := 0) (userData : UInt64)
+  (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue a multishot `recvmsg` from buffer group `bgid`: one completion per
+message, each decodable with `RecvMsg.ofCqe?`. Each group buffer must hold a
+16-byte header, a 128-byte address, `controlLen` and the payload. -/
+@[extern "lean_io_uring_prep_recvmsg_multishot"]
+opaque prepRecvMsgMultishot (ring : @& Ring) (fd : Int32) (bgid : UInt16) (controlLen : UInt32 := 0)
+  (flags : UInt32 := 0) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-! ### Socket options (Linux 6.7+; see `Sys` for blocking fallbacks) -/
+
+/-- Queue `setsockopt(fd, level, optname, value)` (`SockOpt`). -/
+@[extern "lean_io_uring_prep_setsockopt"]
+opaque prepSetsockopt (ring : @& Ring) (fd : Int32) (level optname : UInt32) (value : ByteArray)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `getsockopt` with a `len`-byte buffer; the value comes back as the
+buffer. The kernel only supports level `SockOpt.solSocket` here (other levels
+fail with `-EOPNOTSUPP`); use `Sys.getsockopt` for those. -/
+@[extern "lean_io_uring_prep_getsockopt"]
+opaque prepGetsockopt (ring : @& Ring) (fd : Int32) (level optname len : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-! ### Filesystem -/
+
+/-- Queue `mkdirat(dirfd, path, mode)`. -/
+@[extern "lean_io_uring_prep_mkdirat"]
+opaque prepMkdirat (ring : @& Ring) (dirfd : Int32) (path : String) (mode : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `unlinkat(dirfd, path, flags)`; `AtFlags.removedir` removes a directory. -/
+@[extern "lean_io_uring_prep_unlinkat"]
+opaque prepUnlinkat (ring : @& Ring) (dirfd : Int32) (path : String) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `renameat2(olddirfd, oldpath, newdirfd, newpath, flags)` (`RenameFlags`). -/
+@[extern "lean_io_uring_prep_renameat"]
+opaque prepRenameat (ring : @& Ring) (olddirfd : Int32) (oldpath : String) (newdirfd : Int32)
+  (newpath : String) (flags : UInt32 := 0) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `linkat(olddirfd, oldpath, newdirfd, newpath, flags)`. -/
+@[extern "lean_io_uring_prep_linkat"]
+opaque prepLinkat (ring : @& Ring) (olddirfd : Int32) (oldpath : String) (newdirfd : Int32)
+  (newpath : String) (flags : UInt32 := 0) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `symlinkat(target, newdirfd, linkpath)`. -/
+@[extern "lean_io_uring_prep_symlinkat"]
+opaque prepSymlinkat (ring : @& Ring) (target : String) (newdirfd : Int32) (linkpath : String)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+@[extern "lean_io_uring_prep_openat2"]
+private opaque prepOpenat2Raw (ring : @& Ring) (dirfd : Int32) (path : String) (flags mode resolve : UInt64)
+  (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+
+/-- Queue `openat2(dirfd, path, how)`. `Cqe.res` is the new fd. -/
+def prepOpenat2 (ring : Ring) (dirfd : Int32) (path : String) (how : OpenHow)
+    (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId :=
+  prepOpenat2Raw ring dirfd path how.flags how.mode how.resolve userData sqeFlags
+
+/-- Queue `ftruncate(fd, len)`. Linux 6.9+ (`Opcode.ftruncate`). -/
+@[extern "lean_io_uring_prep_ftruncate"]
+opaque prepFtruncate (ring : @& Ring) (fd : Int32) (len : UInt64) (userData : UInt64)
+  (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `posix_fadvise(fd, offset, len, advice)` (`FadviseAdvice`). -/
+@[extern "lean_io_uring_prep_fadvise"]
+opaque prepFadvise (ring : @& Ring) (fd : Int32) (offset len : UInt64) (advice : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `sync_file_range(fd, offset, len, flags)` (`SyncFileRangeFlags`). -/
+@[extern "lean_io_uring_prep_sync_file_range"]
+opaque prepSyncFileRange (ring : @& Ring) (fd : Int32) (offset : UInt64) (len flags : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `pipe2(flags)`; decode the fds with `Cqe.pipeFds?`. Recent kernels (`Opcode.pipe`). -/
+@[extern "lean_io_uring_prep_pipe"]
+opaque prepPipe (ring : @& Ring) (flags : UInt32 := 0) (userData : UInt64)
+  (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `splice(fdIn, offIn, fdOut, offOut, nbytes, flags)`; an offset of `-1`
+uses (and advances) the file position, and must be `-1` for a pipe. -/
+@[extern "lean_io_uring_prep_splice"]
+opaque prepSplice (ring : @& Ring) (fdIn : Int32) (offIn : Int64) (fdOut : Int32) (offOut : Int64)
+  (nbytes : UInt32) (flags : UInt32 := 0) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `tee(fdIn, fdOut, nbytes, flags)`: duplicate pipe data without consuming it. -/
+@[extern "lean_io_uring_prep_tee"]
+opaque prepTee (ring : @& Ring) (fdIn fdOut : Int32) (nbytes : UInt32) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue cancellation of ops on `fd` (all of them with `CancelFlags.all`, then
+`res` is the count). -/
+@[extern "lean_io_uring_prep_cancel_fd"]
+opaque prepCancelFd (ring : @& Ring) (fd : Int32) (flags : UInt32 := 0) (userData : UInt64)
+  (sqeFlags : UInt8 := 0) : IO OpId
+
+/-! ### Notification and batching -/
+
+/-- Note: io_uring waits for readiness even on `O_NONBLOCK` descriptors such as a
+non-blocking eventfd, so a ring read of an unsignalled eventfd blocks rather
+than failing with `-EAGAIN`.
+
+`io_uring_register_eventfd`: the kernel signals `fd` (an eventfd, see
+`Sys.eventfd`) whenever a completion is posted — for integrating the ring
+into another event loop. With `async`, only for completions of ops that
+didn't complete inline. -/
+@[extern "lean_io_uring_register_eventfd"]
+opaque registerEventfd (ring : @& Ring) (fd : Int32) (async : Bool := false) : IO Unit
+
+@[extern "lean_io_uring_unregister_eventfd"]
+opaque unregisterEventfd (ring : @& Ring) : IO Unit
+
+/-- Wait until at least `waitNr` completions are ready (giving up after
+`timeoutNs`; 0 = never), then consume up to `max` of them in one call.
+`waitNr = 0` doesn't wait. -/
+@[extern "lean_io_uring_wait_batch"]
+opaque waitBatch (ring : @& Ring) (waitNr max : UInt32) (timeoutNs : UInt64 := 0) : IO (Array Cqe)
+
+/-- Consume up to `max` ready completions without waiting. -/
+def peekBatch (ring : Ring) (max : UInt32) : IO (Array Cqe) := ring.waitBatch 0 max
+
 /-- Whether the running kernel supports `opcode` (`Opcode.*`). -/
 @[extern "lean_io_uring_op_supported"]
 opaque opSupported (ring : @& Ring) (opcode : UInt8) : IO Bool
@@ -825,5 +1230,40 @@ def run1 (ring : Ring) : IO Cqe := do
   ring.waitCqe
 
 end Ring
+
+/-! ## Plain syscalls
+
+Blocking helpers outside the ring, for what io_uring cannot do or only does on
+newer kernels. -/
+namespace Sys
+
+/-- `setsockopt(fd, level, optname, value)` (`SockOpt`). -/
+@[extern "lean_io_uring_sys_setsockopt"]
+opaque setsockopt (fd : Int32) (level optname : UInt32) (value : @& ByteArray) : IO Unit
+
+/-- `getsockopt` with a `len`-byte buffer. -/
+@[extern "lean_io_uring_sys_getsockopt"]
+opaque getsockopt (fd : Int32) (level optname len : UInt32) : IO ByteArray
+
+@[extern "lean_io_uring_sys_getsockname"] private opaque getsocknameBytes (fd : Int32) : IO ByteArray
+@[extern "lean_io_uring_sys_getpeername"] private opaque getpeernameBytes (fd : Int32) : IO ByteArray
+
+/-- The socket's local address, e.g. the port picked after binding port 0. -/
+def getsockname (fd : Int32) : IO SockAddr := do
+  let some a := SockAddr.ofBytes? (← getsocknameBytes fd)
+    | throw <| IO.userError "getsockname: unsupported address family"
+  return a
+
+/-- The connected peer's address. -/
+def getpeername (fd : Int32) : IO SockAddr := do
+  let some a := SockAddr.ofBytes? (← getpeernameBytes fd)
+    | throw <| IO.userError "getpeername: unsupported address family"
+  return a
+
+/-- `eventfd(initval, flags)` (flags: `OpenFlags.cloexec` / `nonblock`, or 1 for semaphore mode). -/
+@[extern "lean_io_uring_sys_eventfd"]
+opaque eventfd (initval : UInt32 := 0) (flags : UInt32 := 0) : IO Int32
+
+end Sys
 
 end IoUring.Raw

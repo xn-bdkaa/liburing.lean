@@ -105,6 +105,19 @@ def withFile (env : Env) (name : String) (k : Int32 → IO Unit) : IO Unit := do
   let fd ← openFile env name
   try k fd finally closeFd env fd
 
+/-- Submit and reap exactly `n` completions, failing (instead of hanging) if
+they don't all arrive within `ms` milliseconds. -/
+def submitReapWithin (ring : Ring) (n : Nat) (ms : Nat := 5000) : IO (Array Cqe) := do
+  discard ring.submit
+  let deadline := (← IO.monoNanosNow) + ms * 1000000
+  let mut out := #[]
+  while out.size < n do
+    let now ← IO.monoNanosNow
+    if now ≥ deadline then
+      throw <| IO.userError s!"only {out.size} of {n} completions within {ms} ms"
+    out := out ++ (← ring.waitBatch 1 (n - out.size).toUInt32 (deadline - now).toUInt64)
+  return out
+
 /-- Submit and reap exactly `n` completions. -/
 def submitReap (ring : Ring) (n : Nat) : IO (Array Cqe) := do
   discard <| ring.submitAndWait n.toUInt32
@@ -1302,6 +1315,496 @@ def sqpollDropPending : Property where
         discard <| IO.Process.run { cmd := "mkfifo", args := #[fifo.toString] }
       dropSqpollPending fifo.toString entries k)
 
+/-! ### Tier 1: polling, messages, socket options, filesystem, batching -/
+
+def eloop : Int32 := -40
+
+def skipUnless (ops : List UInt8) (why : String) (env : Env) : IO (Option String) := do
+  for op in ops do
+    unless ← env.ring.opSupported op do return some why
+  return none
+
+def newSocketT (env : Env) (fds : IO.Ref (Array Int32)) (family type : UInt32) : IO Int32 := do
+  let fd := (← run env (env.ring.prepSocket family (type ||| SockType.cloexec) 0 0)).toInt32
+  fds.modify (·.push fd)
+  return fd
+
+/-- A UDP socket bound to 127.0.0.1 on a kernel-chosen port, and its address. -/
+def udpSocket (env : Env) (fds : IO.Ref (Array Int32)) : IO (Int32 × SockAddr) := do
+  let fd ← newSocketT env fds AddressFamily.inet SockType.dgram
+  discard <| run env (env.ring.prepBind fd (.inet SockAddr.loopback 0) 0)
+  let addr ← Sys.getsockname fd
+  match addr with
+  | .inet a p => expect (a == SockAddr.loopback && p != 0) s!"bound to {a}:{p}"
+  | _ => throw <| IO.userError "getsockname: not an IPv4 address"
+  return (fd, addr)
+
+def sameAddr (a b : SockAddr) : Bool := a.toBytes.data == b.toBytes.data
+
+/--
+Polling a FIFO: a one-shot poll fires with `POLLIN` once data arrives; a
+multishot poll fires once per write until removed (final `-ECANCELED`); an
+update switches a pending `POLLIN` poll to `POLLOUT`, which fires at once.
+-/
+def pollProp : Property where
+  name := "poll"
+  gen env _ := do
+    let mode ← Gen.nat 0 2
+    let k ← Gen.nat 1 5
+    return (#["one-shot", s!"multishot × {k}", "update"][mode]!, withFifo env fun fd => do
+      let ring ← Ring.init 8
+      let feed : IO Unit := do   -- write a byte through env.ring
+        discard <| run env (env.ring.prepWrite fd (ByteArray.mk #[1]) currentPos 0)
+      let drain : IO Unit := do
+        discard <| run env (env.ring.prepRead fd (ByteArray.emptyWithCapacity 64) 64 currentPos 0)
+      match mode with
+      | 0 =>
+        let p ← ring.prepPollAdd fd PollMask.in 0
+        discard ring.submit
+        expect (← ring.peekCqe).isNone "poll fired on an empty FIFO"
+        feed
+        let c ← ring.waitCqe
+        expect (c.opId == p && c.res.toUInt32 &&& PollMask.in != 0) s!"{repr c}"
+        drain
+      | 1 =>
+        let p ← ring.prepPollMultishot fd PollMask.in 0
+        discard ring.submit
+        for _ in [0:k] do
+          feed
+          let c ← ring.waitCqe
+          expect (c.opId == p && c.flags &&& CqeFlags.more != 0 &&
+                  c.res.toUInt32 &&& PollMask.in != 0) s!"{repr c}"
+          drain
+        let rm ← ring.prepPollRemove p 0
+        for c in ← submitReapWithin ring 2 do
+          if c.opId == rm then expect (c.res == 0) s!"remove res {c.res}"
+          else expect (c.opId == p && c.res == ecanceled && c.flags &&& CqeFlags.more == 0) s!"{repr c}"
+      | _ =>
+        let p ← ring.prepPollAdd fd PollMask.in 0
+        discard ring.submit
+        let up ← ring.prepPollUpdate p PollMask.out 0 0
+        for c in ← submitReapWithin ring 2 do
+          if c.opId == up then expect (c.res == 0) s!"update res {c.res}"
+          else expect (c.opId == p && c.res.toUInt32 &&& PollMask.out != 0) s!"{repr c}"
+      expect ((← ring.inflight) == 0) "inflight")
+
+/--
+UDP over loopback: datagrams sent with `sendto` or `sendmsg` arrive whole
+through `recvmsg` with the sender's address; a receive buffer smaller than
+the datagram yields its prefix flagged `MSG_TRUNC`.
+-/
+def udpProp : Property where
+  name := "udp"
+  skip? := needsBindListen
+  gen env size := do
+    let mut msgs := #[]
+    for _ in [0:← Gen.nat 1 6] do
+      msgs := msgs.push (← Gen.bytes (← Gen.nat 1 (size * 16)), ← Gen.bool, ← Gen.nat 1 (size * 16))
+    return (s!"{msgs.map fun (d, viaMsg, cap) => (d.size, viaMsg, cap)}", withFds env fun fds => do
+      let (a, aAddr) ← udpSocket env fds
+      let (b, bAddr) ← udpSocket env fds
+      for (d, viaMsg, cap) in msgs do
+        if viaMsg then discard <| run env (env.ring.prepSendMsg a d (some bAddr) #[] 0 0)
+        else discard <| run env (env.ring.prepSendTo a d bAddr 0 0)
+        discard <| env.ring.prepRecvMsg b .empty cap.toUInt32 0 0 0
+        let c ← env.ring.run1
+        let n ← c.check
+        let some m := RecvMsg.ofCqe? c | throw <| IO.userError "recvmsg: undecodable"
+        let want := d.extract 0 (min cap d.size)
+        expect (m.data.data == want.data) s!"payload {showBytes m.data}, expected {showBytes want}"
+        expect (n.toNat == want.size) s!"res {n}"
+        expect (m.source.map (sameAddr · aAddr) == some true) "wrong source address"
+        expect ((m.flags &&& MsgFlags.trunc != 0) == (cap < d.size)) s!"msg flags {m.flags}")
+
+/-- A multishot `recvmsg` over a buffer ring delivers each datagram with its
+payload and source address, then ends with `-ECANCELED` when cancelled. -/
+def recvmsgMultishot : Property where
+  name := "recvmsg-multishot"
+  skip? := needsBindListen
+  gen env size := do
+    let mut msgs := #[]
+    for _ in [0:← Gen.nat 1 8] do msgs := msgs.push (← Gen.bytes (← Gen.nat 1 (size * 8)))
+    return (s!"{msgs.map (·.size)}", withFds env fun fds => do
+      let (a, aAddr) ← udpSocket env fds
+      let (b, _) ← udpSocket env fds
+      let bAddr ← Sys.getsockname b
+      let ring ← Ring.init 8
+      ring.setupBufRing 5 16 (16 + 128 + 1024).toUInt32
+      let ms ← ring.prepRecvMsgMultishot b 5 0 0 0
+      discard ring.submit
+      for d in msgs do
+        discard <| run env (env.ring.prepSendTo a d bAddr 0 0)
+        let c ← ring.waitCqe
+        expect (c.opId == ms && c.flags &&& CqeFlags.more != 0) s!"{repr c}"
+        let some m := RecvMsg.ofCqe? c | throw <| IO.userError "undecodable"
+        expect (m.data.data == d.data) s!"payload {showBytes m.data}, expected {showBytes d}"
+        expect (m.source.map (sameAddr · aAddr) == some true) "wrong source address"
+      let cancel ← ring.prepCancel ms 0 0
+      for c in ← submitReap ring 2 do
+        if c.opId == cancel then expect (c.res == 0) s!"cancel res {c.res}"
+        else expect (c.res == ecanceled && c.flags &&& CqeFlags.more == 0) s!"final {repr c}"
+      ring.freeBufRing 5)
+
+/-- A file descriptor passed with `SCM_RIGHTS` over a Unix socket arrives as a
+new fd that reads the same file. -/
+def fdPassing : Property where
+  name := "fd-passing"
+  skip? := needsBindListen
+  gen env size := do
+    let content ← Gen.bytes (← Gen.nat 1 (size * 64))
+    return (s!"{content.size} bytes", withFds env fun fds => do
+      let addr := SockAddr.unix (← unixPath env "pass.sock")
+      let lfd ← listenOn env fds addr
+      let (cfd, sfd, _) ← connectPair env fds lfd addr
+      let file ← openFile env "passed"
+      fds.modify (·.push file)
+      writeAll env file 0 content
+      discard <| run env (env.ring.prepSendMsg cfd (ByteArray.mk #[42]) none #[Cmsg.rights #[file]] 0 0)
+      discard <| env.ring.prepRecvMsg sfd .empty 1 64 0 0
+      let some m := RecvMsg.ofCqe? (← env.ring.run1) | throw <| IO.userError "undecodable"
+      let some #[got] := m.control.findSome? Cmsg.fds? | throw <| IO.userError "no SCM_RIGHTS"
+      fds.modify (·.push got)
+      expect (got != file) "received the same fd number"
+      discard <| env.ring.prepRead got (ByteArray.emptyWithCapacity content.size) content.size.toUInt32 0 0
+      let c ← env.ring.run1
+      expect (c.buffer?.map (·.data) == some content.data) "passed fd reads different data")
+
+/-- Socket options round-trip through the blocking helpers and, where the
+kernel supports it, through the ring. -/
+def sockopts : Property where
+  name := "sockopts"
+  gen env _ := do
+    let opts : Array (String × UInt32 × UInt32) := #[
+      ("SO_REUSEADDR", SockOpt.solSocket, SockOpt.reuseaddr),
+      ("SO_KEEPALIVE", SockOpt.solSocket, SockOpt.keepalive),
+      ("TCP_NODELAY", SockOpt.ipprotoTcp, SockOpt.tcpNodelay)]
+    let (name, level, opt) := opts[← Gen.nat 0 2]!
+    let v : Int32 := if ← Gen.bool then 1 else 0
+    let viaRing ← Gen.bool
+    return (s!"{name} := {v} via {if viaRing then "ring" else "syscall"}", withFds env fun fds => do
+      let fd ← newSocketT env fds AddressFamily.inet SockType.stream
+      if viaRing then
+        discard <| env.ring.prepSetsockopt fd level opt (SockOpt.ofInt v) 0
+        let c ← env.ring.run1
+        if c.res == -Errno.eopnotsupp || c.res == -Errno.einval then return  -- kernel < 6.7
+        discard c.check
+        discard <| env.ring.prepGetsockopt fd level opt 4 0
+        let c ← env.ring.run1
+        if level == SockOpt.solSocket then
+          discard c.check
+          expect ((c.buffer?.bind SockOpt.toInt?) == some v) s!"ring getsockopt {repr c}"
+        else  -- the kernel's ring getsockopt only handles SOL_SOCKET
+          expect (c.res == -Errno.eopnotsupp) s!"ring getsockopt beyond SOL_SOCKET: {repr c}"
+      else
+        Sys.setsockopt fd level opt (SockOpt.ofInt v)
+      let got ← Sys.getsockopt fd level opt 4
+      expect (SockOpt.toInt? got == some v) s!"getsockopt {got.toList}")
+
+/-! #### Filesystem model -/
+
+inductive FsEnt where
+  | dir
+  /-- A file or symlink: index into the model's inode table. -/
+  | ino (i : Nat)
+  deriving BEq, Repr, Inhabited
+
+inductive Inode where
+  | file (data : ByteArray)
+  | sym (target : String)
+  deriving Inhabited
+
+inductive FsOp where
+  | mkdir (n : String)
+  | create (n : String) (data : ByteArray)
+  | rename (a b : String) (noreplace : Bool)
+  | link (a b : String)
+  | symlink (target n : String)
+  | unlink (n : String)
+  | rmdir (n : String)
+
+instance : ToString FsOp where
+  toString
+    | .mkdir n => s!"mkdir {n}" | .create n d => s!"create {n} ({d.size}B)"
+    | .rename a b nr => s!"rename {a}→{b}{if nr then " noreplace" else ""}"
+    | .link a b => s!"link {a}→{b}" | .symlink t n => s!"symlink {n}→{t}"
+    | .unlink n => s!"unlink {n}" | .rmdir n => s!"rmdir {n}"
+
+structure FsModel where
+  ents : Array (String × FsEnt) := #[]
+  inodes : Array Inode := #[]
+
+namespace FsModel
+def get? (m : FsModel) (n : String) : Option FsEnt := (m.ents.find? (·.1 == n)).map (·.2)
+def set (m : FsModel) (n : String) (e : FsEnt) : FsModel := { m with ents := (m.ents.filter (·.1 != n)).push (n, e) }
+def erase (m : FsModel) (n : String) : FsModel := { m with ents := m.ents.filter (·.1 != n) }
+def newIno (m : FsModel) (i : Inode) : FsModel × FsEnt := ({ m with inodes := m.inodes.push i }, .ino m.inodes.size)
+
+/-- Expected result (0 or `-errno`) and the model afterwards. -/
+def step (m : FsModel) : FsOp → Int32 × FsModel
+  | .mkdir n => if (m.get? n).isSome then (-Errno.eexist, m) else (0, m.set n .dir)
+  | .create n d => if (m.get? n).isSome then (-Errno.eexist, m) else
+      let (m, e) := m.newIno (.file d); (0, m.set n e)
+  | .symlink t n => if (m.get? n).isSome then (-Errno.eexist, m) else
+      let (m, e) := m.newIno (.sym t); (0, m.set n e)
+  | .unlink n => match m.get? n with
+      | none => (-Errno.enoent, m) | some .dir => (-Errno.eisdir, m) | some _ => (0, m.erase n)
+  | .rmdir n => match m.get? n with
+      | none => (-Errno.enoent, m) | some .dir => (0, m.erase n) | some _ => (-Errno.enotdir, m)
+  | .link a b => match m.get? a, m.get? b with
+      | none, _ => (-Errno.enoent, m) | _, some _ => (-Errno.eexist, m)
+      | some .dir, _ => (-Errno.eperm, m) | some e, none => (0, m.set b e)
+  | .rename a b noreplace => match m.get? a, m.get? b with
+      | none, _ => (-Errno.enoent, m)
+      | some e, none => (0, (m.erase a).set b e)
+      | some ea, some eb =>
+        if noreplace then (-Errno.eexist, m)
+        else if a == b || (ea == eb && ea != .dir) then (0, m)  -- same name or inode: no-op
+        else match ea, eb with
+          | .dir, .dir => (0, (m.erase a).set b .dir)
+          | .dir, _ => (-Errno.enotdir, m)
+          | _, .dir => (-Errno.eisdir, m)
+          | e, _ => (0, (m.erase a).set b e)
+end FsModel
+
+def fsNames : Array String := #["a", "b", "c", "d"]
+
+def genFsOp (size : Nat) : Gen FsOp := do
+  let name : Gen String := do return fsNames[← Gen.nat 0 3]!
+  match ← Gen.nat 0 6 with
+  | 0 => return .mkdir (← name)
+  | 1 => return .create (← name) (← Gen.bytes (← Gen.nat 0 (size * 8)))
+  | 2 => return .rename (← name) (← name) (← Gen.bool)
+  | 3 => return .link (← name) (← name)
+  | 4 => return .symlink (← name) (← name)
+  | 5 => return .unlink (← name)
+  | _ => return .rmdir (← name)
+
+/-- Run one op in directory `dir`; its result (0 or `-errno`). -/
+def runFsOp (env : Env) (dir : System.FilePath) : FsOp → IO Int32
+  | .mkdir n => do
+    discard <| env.ring.prepMkdirat atFdcwd (dir / n).toString 0o755 0
+    return (← env.ring.run1).res
+  | .create n d => do
+    discard <| env.ring.prepOpenat atFdcwd (dir / n).toString
+      (OpenFlags.wronly ||| OpenFlags.creat ||| OpenFlags.excl ||| OpenFlags.cloexec) 0o644 0
+    let c ← env.ring.run1
+    if c.res < 0 then return c.res
+    if d.size > 0 then writeAll env c.res 0 d
+    closeFd env c.res
+    return 0
+  | .rename a b nr => do
+    discard <| env.ring.prepRenameat atFdcwd (dir / a).toString atFdcwd (dir / b).toString
+      (if nr then RenameFlags.noreplace else 0) 0
+    return (← env.ring.run1).res
+  | .link a b => do
+    discard <| env.ring.prepLinkat atFdcwd (dir / a).toString atFdcwd (dir / b).toString 0 0
+    return (← env.ring.run1).res
+  | .symlink t n => do
+    discard <| env.ring.prepSymlinkat t atFdcwd (dir / n).toString 0
+    return (← env.ring.run1).res
+  | .unlink n => do
+    discard <| env.ring.prepUnlinkat atFdcwd (dir / n).toString 0 0
+    return (← env.ring.run1).res
+  | .rmdir n => do
+    discard <| env.ring.prepUnlinkat atFdcwd (dir / n).toString AtFlags.removedir 0
+    return (← env.ring.run1).res
+
+/-- `statx` without following symlinks: `none` if the path doesn't exist. -/
+def lstatx (env : Env) (path : System.FilePath) : IO (Option Statx) := do
+  discard <| env.ring.prepStatx atFdcwd path.toString AtFlags.symlinkNofollow StatxMask.basicStats 0
+  let c ← env.ring.run1
+  if c.res == enoent then return none
+  discard c.check
+  return c.buffer?.bind Statx.ofBytes?
+
+/--
+Model-based filesystem test: random sequences of mkdir / create / rename
+(optionally `RENAME_NOREPLACE`) / link / symlink / unlink / rmdir over four
+names give exactly the model's result or errno for every op, and the final
+directory matches the model: entry types, file contents, symlink lengths,
+shared inodes and link counts.
+-/
+def fsModel : Property where
+  name := "fs-model"
+  gen env size := do
+    let mut ops := #[]
+    for _ in [0:← Gen.nat 1 (4 + size / 4)] do ops := ops.push (← genFsOp size)
+    let tag ← Gen.u64
+    return (s!"{ops}", do
+      let dir := env.dir / s!"fs-{tag}"
+      IO.FS.createDirAll dir
+      try
+        let mut m : FsModel := {}
+        for op in ops do
+          let (want, m') := m.step op
+          let got ← runFsOp env dir op
+          expect (got == want) s!"{op}: res {got}, model says {want}"
+          m := m'
+        let mut inos : Array (Nat × UInt64) := #[]
+        for n in fsNames do
+          let st? ← lstatx env (dir / n)
+          match m.get? n, st? with
+          | none, none => pure ()
+          | some .dir, some st => expect (st.mode &&& 0o170000 == 0o040000) s!"{n}: not a directory"
+          | some (.ino i), some st =>
+            let links := (m.ents.filter (·.2 == .ino i)).size
+            expect (st.nlink.toNat == links) s!"{n}: nlink {st.nlink}, model {links}"
+            if let some (_, ino) := inos.find? (·.1 == i) then
+              expect (st.ino == ino) s!"{n}: not the same inode as its hard link"
+            inos := inos.push (i, st.ino)
+            match m.inodes[i]! with
+            | .file d =>
+              expect (st.mode &&& 0o170000 == 0o100000) s!"{n}: not a regular file"
+              let got ← IO.FS.readBinFile (dir / n)
+              expect (got.data == d.data) s!"{n}: contents differ"
+            | .sym t =>
+              expect (st.mode &&& 0o170000 == 0o120000) s!"{n}: not a symlink"
+              expect (st.size.toNat == t.utf8ByteSize) s!"{n}: symlink length {st.size}"
+          | e, st => throw <| IO.userError s!"{n}: model {repr e}, on disk {st.isSome}"
+      finally IO.FS.removeDirAll dir)
+
+/-- `openat2` resolution limits: `beneath` refuses to escape the directory
+(`-EXDEV`), `noSymlinks` refuses symlinks (`-ELOOP`), and plain paths open. -/
+def openat2Resolve : Property where
+  name := "openat2-resolve"
+  gen env _ := do
+    let which ← Gen.nat 0 2
+    return (#["escape with beneath", "symlink with noSymlinks", "plain path"][which]!, do
+      let dir := env.dir / "o2"
+      IO.FS.createDirAll dir
+      IO.FS.writeFile (env.dir / "outside") "x"
+      IO.FS.writeFile (dir / "inside") "y"
+      discard <| run env (env.ring.prepOpenat atFdcwd dir.toString
+        (OpenFlags.rdonly ||| OpenFlags.directory ||| OpenFlags.cloexec) 0 0) |>.map (·.toInt32)
+      let dfd := (← run env (env.ring.prepOpenat atFdcwd dir.toString
+        (OpenFlags.rdonly ||| OpenFlags.directory ||| OpenFlags.cloexec) 0 0)).toInt32
+      try
+        let lnk := dir / "lnk"
+        unless ← lnk.pathExists do discard <| run env (env.ring.prepSymlinkat "inside" atFdcwd lnk.toString 0)
+        let rd := OpenFlags.rdonly.toUInt64 ||| OpenFlags.cloexec.toUInt64
+        let (path, how, want) := match which with
+          | 0 => ("../outside", ({ flags := rd, resolve := ResolveFlags.beneath } : OpenHow), some (-Errno.exdev))
+          | 1 => ("lnk", { flags := rd, resolve := ResolveFlags.noSymlinks }, some eloop)
+          | _ => ("inside", { flags := rd, resolve := ResolveFlags.beneath }, none)
+        discard <| env.ring.prepOpenat2 dfd path how 0
+        let c ← env.ring.run1
+        match want with
+        | some e => expect (c.res == e) s!"res {c.res}, expected {e}"
+        | none => closeFd env (← c.check).toInt32
+      finally closeFd env dfd)
+
+/-- `ftruncate` sets the size (statx agrees; Linux 6.9+), and `fadvise` and
+`sync_file_range` succeed on a written file. -/
+def fileMisc : Property where
+  name := "file-misc"
+  gen env size := do
+    let data ← Gen.bytes (← Gen.nat 1 (size * 64))
+    let len ← Gen.nat 0 (2 * data.size)
+    let advice ← Gen.nat 0 5
+    return (s!"{data.size} bytes, truncate to {len}, advice {advice}", withFile env "misc" fun fd => do
+      writeAll env fd 0 data
+      discard <| run env (env.ring.prepFadvise fd 0 data.size.toUInt64 advice.toUInt32 0)
+      discard <| run env (env.ring.prepSyncFileRange fd 0 data.size.toUInt32
+        (SyncFileRangeFlags.waitBefore ||| SyncFileRangeFlags.write ||| SyncFileRangeFlags.waitAfter) 0)
+      if ← env.ring.opSupported Opcode.ftruncate then
+        discard <| run env (env.ring.prepFtruncate fd len.toUInt64 0)
+        let st ← statxOf env "misc"
+        expect (st.size.toNat == len) s!"size {st.size} after ftruncate {len}")
+
+/-- Pipes: `tee` duplicates pipe data without consuming it and `splice` moves
+it into a file, so the file and the second pipe both end up with the data. -/
+def pipeSpliceTee : Property where
+  name := "pipe-splice-tee"
+  skip? := skipUnless [Opcode.pipe, Opcode.splice, Opcode.tee] "kernel lacks IORING_OP_PIPE"
+  gen env size := do
+    let data ← Gen.bytes (← Gen.nat 1 (size * 32))
+    return (s!"{data.size} bytes", withFds env fun fds => do
+      let mkPipe : IO (Int32 × Int32) := do
+        discard <| env.ring.prepPipe OpenFlags.cloexec 0
+        let c ← env.ring.run1
+        discard c.check
+        let some (r, w) := c.pipeFds? | throw <| IO.userError "pipe: no fds"
+        fds.modify (·.push r |>.push w)
+        return (r, w)
+      let (r1, w1) ← mkPipe
+      let (r2, w2) ← mkPipe
+      writeAll env w1 0 data   -- offset ignored for pipes
+      expect ((← run env (env.ring.prepTee r1 w2 data.size.toUInt32 0 0)).toNat == data.size) "short tee"
+      let file ← openFile env "spliced"
+      fds.modify (·.push file)
+      expect ((← run env (env.ring.prepSplice r1 (-1) file 0 data.size.toUInt32 0 0)).toNat == data.size)
+        "short splice"
+      let got ← IO.FS.readBinFile (env.dir / "spliced")
+      expect (got.data == data.data) "spliced file differs"
+      discard <| env.ring.prepRead r2 (ByteArray.emptyWithCapacity data.size) data.size.toUInt32 currentPos 0
+      let c ← env.ring.run1
+      expect (c.buffer?.map (·.data) == some data.data) "tee'd pipe differs")
+
+/-- `cancel_fd` with `all` cancels every pending op on a descriptor and
+reports how many. -/
+def cancelFd : Property where
+  name := "cancel-fd"
+  gen env _ := do
+    let k ← Gen.nat 1 6
+    return (s!"{k} pending reads", withFifo env fun fd => do
+      let ring ← Ring.init 16
+      for i in [0:k] do discard <| ring.prepRead fd (ByteArray.emptyWithCapacity 8) 8 currentPos i.toUInt64
+      discard ring.submit
+      let cancel ← ring.prepCancelFd fd CancelFlags.all 99
+      for c in ← submitReapWithin ring (k + 1) do
+        if c.opId == cancel then expect (c.res == k.toInt32) s!"cancel_fd res {c.res}, expected {k}"
+        else expect (c.res == ecanceled) s!"read res {c.res}")
+
+/-- A registered eventfd is signalled when completions are posted, and no
+longer once unregistered. -/
+def eventfdProp : Property where
+  name := "eventfd"
+  gen env _ := do
+    let k ← Gen.nat 1 8
+    return (s!"{k} nops", withFds env fun fds => do
+      let efd ← Sys.eventfd 0 (OpenFlags.cloexec ||| OpenFlags.nonblock)
+      fds.modify (·.push efd)
+      let ring ← Ring.init 16
+      ring.registerEventfd efd
+      for i in [0:k] do discard <| ring.prepNop i.toUInt64
+      discard <| submitReap ring k
+      discard <| env.ring.prepRead efd (ByteArray.emptyWithCapacity 8) 8 0 0
+      let c ← env.ring.run1
+      let v := (c.buffer?.bind fun b => if b.size == 8 then some (b.toList.foldr (fun x a => a * 256 + x.toNat) 0) else none)
+      expect ((v.getD 0) ≥ 1) s!"eventfd not signalled: {repr c}"
+      ring.unregisterEventfd
+      discard <| ring.prepNop 0
+      discard <| submitReap ring 1
+      -- io_uring waits on the eventfd even though it is O_NONBLOCK, so check
+      -- "not readable" with a poll that must not fire, then remove it.
+      let p ← env.ring.prepPollAdd efd PollMask.in 0
+      discard env.ring.submit
+      expect (← env.ring.waitCqeTimeout (msNs 20)).isNone "signalled after unregistering"
+      let rm ← env.ring.prepPollRemove p 0
+      for c in ← submitReap env.ring 2 do
+        if c.opId == rm then discard c.check else expect (c.res == ecanceled) s!"poll {repr c}")
+
+/-- `waitBatch` reaps many completions per call, honours `max`, returns
+nothing from an idle ring after the timeout, and `peekBatch` never blocks. -/
+def waitBatchProp : Property where
+  name := "wait-batch"
+  gen _ _ := do
+    let k ← Gen.nat 1 16
+    let max ← Gen.nat 1 k
+    return (s!"{k} nops, max {max}", do
+      let ring ← Ring.init 32
+      let mut ids := #[]
+      for i in [0:k] do ids := ids.push (← ring.prepNop i.toUInt64)
+      discard ring.submit
+      let first ← ring.waitBatch k.toUInt32 max.toUInt32
+      expect (first.size == max) s!"got {first.size}, max {max}"
+      let rest ← ring.peekBatch 64
+      let all := (first ++ rest).map (·.opId.val) |>.qsort (· < ·)
+      expect (all == ids.map (·.val)) "batched completions differ from submitted ops"
+      expect (← ring.peekBatch 64).isEmpty "extra completions"
+      let (r, dt) ← timed (ring.waitBatch 1 8 (msNs 5))
+      expect (r.isEmpty && dt ≥ 5000000) s!"idle wait: {r.size} after {dt} ns")
+
 def allProperties : List Property :=
   [roundtrip, model, accounting, sharedBufferUnchanged, badFd, dropPending,
    vectored, readvMismatch, linkOrder, linkFailure, chainOverflow, badSqeFlags,
@@ -1309,7 +1812,8 @@ def allProperties : List Property :=
    cancelUnknown, timeoutRemoveUpdate, waitTimeout, sockaddrCodec, socketStream, acceptPeer,
    multishotAccept, connectErrors, setupConfigs, setupInvalid, attachWq, singleIssuerThread,
    dropDisabledRing, fixedFiles, directAccept, fixedBuffers, fixedBufferBusy, bufRingRecv,
-   bufRingSelect, sqpollDropPending]
+   bufRingSelect, sqpollDropPending, pollProp, udpProp, recvmsgMultishot, fdPassing, sockopts,
+   fsModel, openat2Resolve, fileMisc, pipeSpliceTee, cancelFd, eventfdProp, waitBatchProp]
 
 /-! ## Driver -/
 
