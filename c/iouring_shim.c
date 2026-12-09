@@ -84,6 +84,7 @@ typedef struct {
 
 typedef struct {
   struct io_uring ring;
+  uint32_t features;   // IORING_FEAT_* reported by the kernel at setup
   optable_t ops;       // ops prepared but not yet completed
   uint64_t next_id;    // next OpId; starts at 1
   uint8_t chain_open;  // last prepared SQE has IOSQE_IO_LINK / IOSQE_IO_HARDLINK
@@ -158,17 +159,48 @@ static void optable_del(optable_t *t, uint64_t k) {
 #define LINK_FLAGS (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)
 
 static lean_external_class *g_ring_class = NULL;
+// Live op records across all rings (diagnostics: leak checks in tests).
+static _Atomic size_t g_live_ops = 0;
 static pthread_once_t g_ring_class_once = PTHREAD_ONCE_INIT;
 
 static void op_release(op_t *op) {
+  g_live_ops--;
   if (op->obj) lean_dec(op->obj);
   if (op->keep) lean_dec(op->keep);
   free(op->iov);
   free(op);
 }
 
+static void ring_free(ring_t *r) {
+  io_uring_queue_exit(&r->ring);
+  free(r->ops.keys);
+  free(r->ops.vals);
+  free(r);
+}
+
+// Release the records of SQEs the kernel has not consumed (from its SQ head
+// to our local tail). Only valid when nothing will consume them any more:
+// after a failed submit on a ring without an SQPOLL thread.
+static void release_unconsumed(ring_t *r) {
+  struct io_uring_sq *sq = &r->ring.sq;
+  unsigned shift = (r->ring.flags & IORING_SETUP_SQE128) ? 1 : 0;
+  // liburing maps SQ index i to sqes[i & mask] (identity sq array, or NO_SQARRAY)
+  for (unsigned i = io_uring_smp_load_acquire(sq->khead); i != sq->sqe_tail; i++) {
+    struct io_uring_sqe *sqe = &sq->sqes[(i & sq->ring_mask) << shift];
+    op_t *op = optable_get(&r->ops, sqe->user_data);
+    if (op) {
+      optable_del(&r->ops, op->id);
+      op_release(op);
+    }
+  }
+}
+
 // Before freeing the ring, every in-flight op must complete: the kernel may
 // still be writing into a buffer we hold. Cancel them all and drain the CQ.
+// If that is impossible (the submit fails, e.g. a SINGLE_ISSUER ring dropped
+// on another thread, or a ring never enabled), ops the kernel never saw are
+// freed, and if any submitted ones remain, the ring and their records are
+// leaked rather than risk the kernel writing into freed memory.
 static void ring_finalize(void *p) {
   ring_t *r = (ring_t *)p;
   if (r->ops.len > 0) {
@@ -181,7 +213,11 @@ static void ring_finalize(void *p) {
       io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ANY);
       io_uring_sqe_set_data64(sqe, 0);  // internal: no op record
     }
-    io_uring_submit(&r->ring);
+    if (io_uring_submit(&r->ring) < 0) {
+      if (!(r->ring.flags & IORING_SETUP_SQPOLL)) release_unconsumed(r);
+      if (r->ops.len == 0) ring_free(r);
+      return;
+    }
     while (r->ops.len > 0) {
       struct io_uring_cqe *cqe;
       int e = io_uring_wait_cqe(&r->ring, &cqe);
@@ -199,10 +235,7 @@ static void ring_finalize(void *p) {
       io_uring_cqe_seen(&r->ring, cqe);
     }
   }
-  io_uring_queue_exit(&r->ring);
-  free(r->ops.keys);
-  free(r->ops.vals);
-  free(r);
+  ring_free(r);
 }
 
 static void ring_foreach(void *p, b_lean_obj_arg f) { (void)p; (void)f; }
@@ -238,6 +271,7 @@ static op_t *op_new(uint64_t user_data, uint8_t kind, lean_object *obj, lean_obj
     return NULL;
   }
   *op = (op_t){ .user_data = user_data, .kind = kind, .obj = obj, .keep = keep };
+  g_live_ops++;
   return op;
 }
 
@@ -256,6 +290,12 @@ static struct io_uring_sqe *op_sqe(ring_t *r, op_t *op, uint8_t sqe_flags, lean_
     int n = io_uring_submit(&r->ring);
     if (n < 0) { e = -n; goto unregister; }
     sqe = io_uring_get_sqe(&r->ring);
+    // With SQPOLL the kernel thread consumes SQEs asynchronously: wait for room.
+    while (!sqe && (r->ring.flags & IORING_SETUP_SQPOLL)) {
+      int w = io_uring_sqring_wait(&r->ring);
+      if (w < 0 && w != -EINTR) { e = -w; goto unregister; }
+      sqe = io_uring_get_sqe(&r->ring);
+    }
     if (!sqe) { e = EBUSY; goto unregister; }
   }
   // io_uring_prep_* helpers leave user_data and flags alone, so set them up front.
@@ -375,20 +415,61 @@ static lean_object *reap(ring_t *r, struct io_uring_cqe *cqe, lean_object **err)
 
 /* ---------- setup ---------- */
 
-// Ring.init (entries : UInt32) (flags : UInt32) : IO Ring
-LEAN_EXPORT lean_obj_res lean_io_uring_queue_init(uint32_t entries, uint32_t flags, lean_obj_arg w) {
+// Setup flags accepted from Lean. Rejected: NO_MMAP and REGISTERED_FD_ONLY
+// (need caller-provided memory / a registered ring fd), HYBRID_IOPOLL (needs
+// a delay parameter), SQE128/CQE32/SQE_MIXED/CQE_MIXED (big entries are only
+// meaningful for uring_cmd, not bound), SQ_REWIND and anything newer.
+#define ALLOWED_SETUP_FLAGS                                                         \
+  (IORING_SETUP_IOPOLL | IORING_SETUP_SQPOLL | IORING_SETUP_SQ_AFF |                \
+   IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_ATTACH_WQ |              \
+   IORING_SETUP_R_DISABLED | IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN |  \
+   IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_SINGLE_ISSUER |                         \
+   IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_NO_SQARRAY)
+
+// Ring.initRaw (entries flags cqEntries sqThreadCpu sqThreadIdle : UInt32) (wqFd : Int32) : IO Ring
+LEAN_EXPORT lean_obj_res lean_io_uring_queue_init_params(uint32_t entries, uint32_t flags,
+                                                         uint32_t cq_entries, uint32_t sq_thread_cpu,
+                                                         uint32_t sq_thread_idle, uint32_t wq_fd,
+                                                         lean_obj_arg w) {
   pthread_once(&g_ring_class_once, register_ring_class);
+  if (flags & ~ALLOWED_SETUP_FLAGS) return io_errno(EINVAL);
   ring_t *r = malloc(sizeof *r);
   if (!r) return io_errno(ENOMEM);
   r->ops = (optable_t){ NULL, NULL, 0, 0 };
   r->next_id = 1;
   r->chain_open = 0;
-  int e = io_uring_queue_init(entries, &r->ring, flags);
+  struct io_uring_params p = {
+    .flags = flags, .cq_entries = cq_entries, .sq_thread_cpu = sq_thread_cpu,
+    .sq_thread_idle = sq_thread_idle, .wq_fd = wq_fd,
+  };
+  int e = io_uring_queue_init_params(entries, &r->ring, &p);
   if (e < 0) {
     free(r);
     return io_errno(-e);
   }
+  r->features = p.features;
   return lean_io_result_mk_ok(lean_alloc_external(g_ring_class, r));
+}
+
+// Immutable facts about a ring, fixed at setup.
+LEAN_EXPORT uint32_t lean_io_uring_features(b_lean_obj_arg rg) { return ring_of(rg)->features; }
+LEAN_EXPORT uint32_t lean_io_uring_setup_flags(b_lean_obj_arg rg) { return ring_of(rg)->ring.flags; }
+LEAN_EXPORT uint32_t lean_io_uring_sq_entries(b_lean_obj_arg rg) { return ring_of(rg)->ring.sq.ring_entries; }
+LEAN_EXPORT uint32_t lean_io_uring_cq_entries(b_lean_obj_arg rg) { return ring_of(rg)->ring.cq.ring_entries; }
+LEAN_EXPORT uint32_t lean_io_uring_ring_fd(b_lean_obj_arg rg) { return (uint32_t)ring_of(rg)->ring.ring_fd; }
+
+// Ring.enable (ring : @& Ring) : IO Unit   -- for rings set up with R_DISABLED
+LEAN_EXPORT lean_obj_res lean_io_uring_enable(b_lean_obj_arg rg, lean_obj_arg w) {
+  int e = io_uring_enable_rings(&ring_of(rg)->ring);
+  if (e < 0) return io_errno(-e);
+  return io_unit();
+}
+
+// Ring.getEvents (ring : @& Ring) : IO Unit   -- flush deferred completions (DEFER_TASKRUN)
+LEAN_EXPORT lean_obj_res lean_io_uring_get_events(b_lean_obj_arg rg, lean_obj_arg w) {
+  int e = io_uring_get_events(&ring_of(rg)->ring);
+  if (e < 0) return io_errno(-e);
+  return io_unit();
 }
 
 /* ---------- prep ---------- */
@@ -840,6 +921,11 @@ LEAN_EXPORT lean_obj_res lean_io_uring_check_res(uint32_t res, lean_obj_arg w) {
   int32_t r = (int32_t)res;
   if (r < 0) return io_errno(-r);
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)r));
+}
+
+// liveOpRecords : IO USize
+LEAN_EXPORT lean_obj_res lean_io_uring_live_ops(lean_obj_arg w) {
+  return lean_io_result_mk_ok(lean_box_usize(g_live_ops));
 }
 
 // liburing version the shim was compiled against.

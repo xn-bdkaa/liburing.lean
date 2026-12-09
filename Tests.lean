@@ -73,6 +73,12 @@ def runProperty (env : Env) (p : Property) (iters baseSeed : Nat) (fixedSize : O
     let seed := baseSeed + i
     let size := fixedSize.getD (1 + i * (maxSize - 1) / max 1 (iters - 1))
     let (desc, check) := Gen.run (p.gen env size) seed
+    let live ← liveOpRecords
+    -- every case must leave no op records behind (rings it created are gone by now)
+    let check := do
+      check
+      let now ← liveOpRecords
+      expect (now == live) s!"op records leaked: {live} before the case, {now} after"
     match ← check.toBaseIO with
     | .ok () => pure ()
     | .error e =>
@@ -881,12 +887,183 @@ def connectErrors : Property where
       let c ← env.ring.run1
       expect (c.res == (if missing then enoent else econnrefused)) s!"res {c.res}")
 
+/-! ### Setup parameters -/
+
+def ebadfd : Int32 := -77
+
+def nextPow2 (n : Nat) : Nat := Id.run do
+  let mut p := 1
+  while p < n do p := 2 * p
+  return p
+
+/-- A valid setup configuration: a task-running mode plus independent extras. -/
+structure SetupCase where
+  entries : Nat
+  mode : String
+  flags : UInt32
+  cq : Option Nat
+  idle : Nat
+  disabled : Bool
+  deriving Repr
+
+def genSetupCase : Gen SetupCase := do
+  let entries ← Gen.nat 1 64
+  let modes : Array (String × UInt32) := #[
+    ("plain", 0),
+    ("sqpoll", SetupFlags.sqpoll),
+    ("sqpoll+aff", SetupFlags.sqpoll ||| SetupFlags.sqAff),
+    ("coop", SetupFlags.coopTaskrun),
+    ("coop+flag", SetupFlags.coopTaskrun ||| SetupFlags.taskrunFlag),
+    ("single", SetupFlags.singleIssuer),
+    ("defer", SetupFlags.singleIssuer ||| SetupFlags.deferTaskrun),
+    ("defer+flag", SetupFlags.singleIssuer ||| SetupFlags.deferTaskrun ||| SetupFlags.taskrunFlag)]
+  let (mode, mflags) := modes[← Gen.nat 0 (modes.size - 1)]!
+  let cq ← if ← Gen.bool then pure (some (← Gen.nat entries (4 * entries))) else pure none
+  let mut flags := mflags
+  if cq.isSome then flags := flags ||| SetupFlags.cqsize
+  if ← Gen.bool then flags := flags ||| SetupFlags.clamp
+  if ← Gen.bool then flags := flags ||| SetupFlags.submitAll
+  let disabled ← Gen.bool
+  if disabled then flags := flags ||| SetupFlags.rDisabled
+  return { entries, mode, flags, cq, idle := ← Gen.nat 0 20, disabled }
+
+/-- Rings set up with any valid combination of flags report the sizes the
+kernel documents, start disabled when asked, and run a workload: more nops
+than the SQ holds, a timeout, deferred completions (visible to `peekCqe`
+only after `getEvents` unless `taskrunFlag`), and teardown with a read still
+pending. -/
+def setupConfigs : Property where
+  name := "setup-configs"
+  gen env _ := do
+    let c ← genSetupCase
+    return (s!"{repr c}", do
+      let ring ← Ring.initParams c.entries.toUInt32
+        { flags := c.flags, cqEntries := (c.cq.getD 0).toUInt32, sqThreadCpu := 0,
+          sqThreadIdle := c.idle.toUInt32 }
+      let sq := nextPow2 c.entries
+      expect (ring.sqEntries.toNat == sq) s!"sqEntries {ring.sqEntries}, expected {sq}"
+      let cq := match c.cq with | some n => nextPow2 n | none => 2 * sq
+      expect (ring.cqEntries.toNat == cq) s!"cqEntries {ring.cqEntries}, expected {cq}"
+      expect (ring.setupFlags &&& c.flags == c.flags) s!"setupFlags {ring.setupFlags} lack {c.flags}"
+      expect (ring.features &&& FeatureFlags.nodrop != 0) s!"features {ring.features}"
+      if c.disabled then
+        discard <| ring.prepNop 1
+        let r ← ring.submit.toBaseIO
+        -- sqpoll: submit only publishes the SQE; it runs once the ring is enabled
+        if c.flags &&& SetupFlags.sqpoll == 0 then
+          expect (r matches .error _) "submitted on a disabled ring"
+        ring.enable
+      -- more nops than the SQ holds: auto-flush
+      let n := 2 * sq + 1
+      for i in [0:n] do discard <| ring.prepNop i.toUInt64
+      discard <| ring.submitAndWait n.toUInt32
+      for _ in [0:n + (if c.disabled then 1 else 0)] do discard (← ring.waitCqe).check
+      -- a timeout: completion is posted by deferred task work
+      let t ← ring.prepTimeout (msNs 1) 0 0 0
+      discard ring.submit
+      IO.sleep 20
+      let isDefer := c.flags &&& SetupFlags.deferTaskrun != 0
+      let hasFlag := c.flags &&& SetupFlags.taskrunFlag != 0
+      if isDefer && !hasFlag then
+        expect (← ring.peekCqe).isNone "deferred completion visible before getEvents"
+        ring.getEvents
+      let some ct ← ring.peekCqe | throw <| IO.userError "timeout completion not visible"
+      expect (ct.opId == t && ct.res == etime) s!"timeout {repr ct}"
+      -- teardown with a read pending on a FIFO (finalizer cancels and drains)
+      let fifo := env.dir / "fifo-setup"
+      unless ← fifo.pathExists do
+        discard <| IO.Process.run { cmd := "mkfifo", args := #[fifo.toString] }
+      discard <| ring.prepOpenat atFdcwd fifo.toString (OpenFlags.rdwr ||| OpenFlags.cloexec) 0 0
+      let fd := (← (← ring.run1).check).toInt32
+      discard <| ring.prepRead fd (ByteArray.emptyWithCapacity 16) 16 currentPos 0
+      discard ring.submit
+      expect ((← ring.inflight) == 1) s!"inflight {← ring.inflight}")
+
+/-- Invalid setups fail: flag combinations the kernel forbids, flags the shim
+does not support yet, and bad sizes. -/
+def setupInvalid : Property where
+  name := "setup-invalid"
+  gen _ _ := do
+    let cases : Array (String × UInt32 × Params) := #[
+      ("sqAff without sqpoll", 4, { flags := SetupFlags.sqAff }),
+      ("deferTaskrun without singleIssuer", 4, { flags := SetupFlags.deferTaskrun }),
+      ("sqpoll with coopTaskrun", 4, { flags := SetupFlags.sqpoll ||| SetupFlags.coopTaskrun }),
+      ("sqpoll with deferTaskrun", 4,
+        { flags := SetupFlags.sqpoll ||| SetupFlags.singleIssuer ||| SetupFlags.deferTaskrun }),
+      ("taskrunFlag alone", 4, { flags := SetupFlags.taskrunFlag }),
+      ("cqsize with cqEntries 0", 4, { flags := SetupFlags.cqsize }),
+      ("cqsize smaller than SQ", 16, { flags := SetupFlags.cqsize, cqEntries := 4 }),
+      ("entries 0", 0, {}),
+      ("NO_MMAP (unsupported)", 4, { flags := 0x4000 }),
+      ("REGISTERED_FD_ONLY (unsupported)", 4, { flags := 0x8000 }),
+      ("SQE128 (unsupported)", 4, { flags := 0x400 }),
+      ("CQE32 (unsupported)", 4, { flags := 0x800 }),
+      ("unknown flag", 4, { flags := 0x2000000 }),
+      ("attachWq to a bad fd", 4, { flags := SetupFlags.attachWq, wqFd := 1000000 })]
+    let (name, entries, p) := cases[← Gen.nat 0 (cases.size - 1)]!
+    return (name, do
+      let r ← (Ring.initParams entries p).toBaseIO
+      expect (r matches .error _) "setup succeeded")
+
+/-- A `sqpoll` ring can share another `sqpoll` ring's poll thread, and both
+keep working, including ops forced onto io-wq workers; attaching to a ring
+without a poll thread fails. -/
+def attachWq : Property where
+  name := "attach-wq"
+  gen _ _ := do
+    let k ← Gen.nat 1 8
+    let target ← Gen.bool
+    return (s!"{k} async nops on {if target then "attached" else "target"} ring", do
+      let a ← Ring.init 4 SetupFlags.sqpoll
+      let b ← Ring.initParams 4 { flags := SetupFlags.sqpoll ||| SetupFlags.attachWq, wqFd := a.fd }
+      expect (b.setupFlags &&& SetupFlags.attachWq != 0) "attachWq not in effect"
+      for r in [a, b] do
+        for i in [0:k] do discard <| r.prepNop i.toUInt64 SqeFlags.async
+        discard <| r.submitAndWait k.toUInt32
+        for _ in [0:k] do discard (← r.waitCqe).check
+      let plain ← Ring.init 4
+      let bad ← (Ring.initParams 4 { flags := SetupFlags.sqpoll ||| SetupFlags.attachWq,
+                                      wqFd := plain.fd }).toBaseIO
+      expect (bad matches .error _) "attached to a ring without a poll thread")
+
+/-- On a `singleIssuer` ring, submitting from another OS thread fails with
+`EEXIST`; the SQE stays queued and the owning thread can submit it. -/
+def singleIssuerThread : Property where
+  name := "single-issuer-thread"
+  gen _ _ := do
+    return ("", do
+      let ring ← Ring.init 4 SetupFlags.singleIssuer
+      let id ← ring.prepNop 1
+      let t ← IO.asTask (prio := .dedicated) ring.submit
+      let r ← IO.wait t
+      expect (r matches .error _) "submit from another thread succeeded"
+      discard <| ring.submitAndWait 1
+      let c ← ring.waitCqe
+      expect (c.opId == id && c.res == 0) s!"{repr c}")
+
+/-- Prepares ops on a ring that is never enabled, then drops it. -/
+@[noinline] def dropDisabled (k : Nat) : IO Unit := do
+  let ring ← Ring.init 4 SetupFlags.rDisabled
+  for i in [0:k] do
+    if i % 2 == 0 then discard <| ring.prepNop i.toUInt64
+    else discard <| ring.prepRead 0 (ByteArray.emptyWithCapacity 8) 8 0 i.toUInt64
+  expect ((← ring.inflight).toNat == k) "inflight"
+
+/-- Dropping a never-enabled ring with queued ops (whose teardown submit
+fails) neither hangs nor crashes. -/
+def dropDisabledRing : Property where
+  name := "drop-disabled"
+  gen _ _ := do
+    let k ← Gen.nat 0 4
+    return (s!"{k} queued ops", dropDisabled k)
+
 def allProperties : List Property :=
   [roundtrip, model, accounting, sharedBufferUnchanged, badFd, dropPending,
    vectored, readvMismatch, linkOrder, linkFailure, chainOverflow, badSqeFlags,
    fileMeta, statxMissing, timeoutFires, timeoutCount, linkTimeout, cancelPending,
    cancelUnknown, timeoutRemoveUpdate, waitTimeout, sockaddrCodec, socketStream, acceptPeer,
-   multishotAccept, connectErrors]
+   multishotAccept, connectErrors, setupConfigs, setupInvalid, attachWq, singleIssuerThread,
+   dropDisabledRing]
 
 /-! ## Driver -/
 

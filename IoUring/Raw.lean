@@ -28,6 +28,11 @@ namespace IoUring.Raw
 @[extern "lean_io_uring_major_version"] opaque majorVersion : Unit → UInt32
 @[extern "lean_io_uring_minor_version"] opaque minorVersion : Unit → UInt32
 
+/-- Diagnostics: op records currently alive across all rings, i.e. ops
+prepared but not yet retired (plus any deliberately leaked by a ring that
+could not be torn down safely). Useful for leak checks in tests. -/
+@[extern "lean_io_uring_live_ops"] opaque liveOpRecords : IO USize
+
 /-! ## Constants -/
 
 /-- `AT_FDCWD`: resolve relative paths against the current directory. -/
@@ -354,6 +359,88 @@ def ofBytes? (b : ByteArray) : Option SockAddr :=
 
 end SockAddr
 
+/-! ## Setup -/
+
+/-!
+Setup flags (`IORING_SETUP_*`) for `Ring.initParams`. Accepted:
+* `iopoll` — busy-poll for completions (O_DIRECT I/O on polling-capable devices only).
+* `sqpoll` — a kernel thread polls the SQ, so submitting needs no syscall while it
+  is awake; `sqAff` pins it to `Params.sqThreadCpu`, `Params.sqThreadIdle` (ms)
+  is how long it spins before sleeping.
+* `cqsize` — use `Params.cqEntries` for the CQ size (default: twice the SQ);
+  `clamp` clamps oversized entry counts instead of failing.
+* `attachWq` — with `sqpoll`, share the SQ poll thread of the ring whose fd is
+  `Params.wqFd` (which must use `sqpoll` too; otherwise setup fails, `ENXIO` on
+  current kernels). Async workers are per task on modern kernels, so this is
+  what attaching amounts to.
+* `rDisabled` — start disabled; `Ring.enable` before submitting.
+* `submitAll` — keep submitting a batch after an SQE fails to be queued.
+* `coopTaskrun` — don't interrupt the task to post completions; `taskrunFlag`
+  additionally lets `peekCqe` notice pending ones.
+* `singleIssuer` — only the thread that created (or enabled) the ring may
+  submit; others get `EEXIST`. Lean may run `IO` on any thread, so use it only
+  where the ring stays on one OS thread.
+* `deferTaskrun` (requires `singleIssuer`) — completions are posted only when
+  the issuer waits; `peekCqe` sees them only after `Ring.getEvents` (or with
+  `taskrunFlag`).
+* `noSqarray` — liburing sets this itself when the kernel supports it.
+
+Rejected with `EINVAL`: `NO_MMAP`, `REGISTERED_FD_ONLY`, `HYBRID_IOPOLL`,
+`SQE128`, `CQE32` and the mixed-size variants, which need features not bound.
+The kernel rejects invalid combinations (e.g. `sqpoll` with `coopTaskrun`, or
+`deferTaskrun` without `singleIssuer`) with `EINVAL`.
+-/
+namespace SetupFlags
+def iopoll       : UInt32 := 0x1
+def sqpoll       : UInt32 := 0x2
+def sqAff        : UInt32 := 0x4
+def cqsize       : UInt32 := 0x8
+def clamp        : UInt32 := 0x10
+def attachWq     : UInt32 := 0x20
+def rDisabled    : UInt32 := 0x40
+def submitAll    : UInt32 := 0x80
+def coopTaskrun  : UInt32 := 0x100
+def taskrunFlag  : UInt32 := 0x200
+def singleIssuer : UInt32 := 0x1000
+def deferTaskrun : UInt32 := 0x2000
+def noSqarray    : UInt32 := 0x10000
+end SetupFlags
+
+/-! Kernel feature bits (`IORING_FEAT_*`) reported by `Ring.features`. -/
+namespace FeatureFlags
+def singleMmap     : UInt32 := 0x1
+def nodrop         : UInt32 := 0x2
+def submitStable   : UInt32 := 0x4
+def rwCurPos       : UInt32 := 0x8
+def curPersonality : UInt32 := 0x10
+def fastPoll       : UInt32 := 0x20
+def poll32Bits     : UInt32 := 0x40
+def sqpollNonfixed : UInt32 := 0x80
+def extArg         : UInt32 := 0x100
+def nativeWorkers  : UInt32 := 0x200
+def rsrcTags       : UInt32 := 0x400
+def cqeSkip        : UInt32 := 0x800
+def linkedFile     : UInt32 := 0x1000
+def regRegRing     : UInt32 := 0x2000
+def recvsendBundle : UInt32 := 0x4000
+def minTimeout     : UInt32 := 0x8000
+def rwAttr         : UInt32 := 0x10000
+def noIowait       : UInt32 := 0x20000
+end FeatureFlags
+
+/-- Parameters for `Ring.initParams` (the inputs of `struct io_uring_params`). -/
+structure Params where
+  flags : UInt32 := 0
+  /-- CQ size; used with `SetupFlags.cqsize`. -/
+  cqEntries : UInt32 := 0
+  /-- CPU for the SQ poll thread; used with `SetupFlags.sqAff`. -/
+  sqThreadCpu : UInt32 := 0
+  /-- Milliseconds the SQ poll thread spins idle before sleeping; with `sqpoll`. -/
+  sqThreadIdle : UInt32 := 0
+  /-- Ring fd whose SQ poll thread to share (see `Ring.fd`); with `SetupFlags.attachWq`. -/
+  wqFd : Int32 := 0
+  deriving Repr, Inhabited
+
 /-! ## Ring -/
 
 private opaque RingPointed : NonemptyType
@@ -368,9 +455,40 @@ instance : Nonempty Ring := RingPointed.property
 
 namespace Ring
 
+@[extern "lean_io_uring_queue_init_params"]
+private opaque initRaw (entries flags cqEntries sqThreadCpu sqThreadIdle : UInt32) (wqFd : Int32) :
+  IO Ring
+
+/-- `io_uring_queue_init_params(entries, ring, params)`: a ring with `entries`
+SQ entries (rounded up to a power of two). -/
+def initParams (entries : UInt32) (p : Params) : IO Ring :=
+  initRaw entries p.flags p.cqEntries p.sqThreadCpu p.sqThreadIdle p.wqFd
+
 /-- `io_uring_queue_init(entries, ring, flags)`. -/
-@[extern "lean_io_uring_queue_init"]
-opaque init (entries : UInt32) (flags : UInt32 := 0) : IO Ring
+def init (entries : UInt32) (flags : UInt32 := 0) : IO Ring :=
+  initParams entries { flags }
+
+/-- Kernel features (`FeatureFlags`) reported at setup. -/
+@[extern "lean_io_uring_features"] opaque features (ring : @& Ring) : UInt32
+/-- Effective setup flags (`SetupFlags`), including any liburing added itself. -/
+@[extern "lean_io_uring_setup_flags"] opaque setupFlags (ring : @& Ring) : UInt32
+/-- Number of SQ entries, as sized by the kernel. -/
+@[extern "lean_io_uring_sq_entries"] opaque sqEntries (ring : @& Ring) : UInt32
+/-- Number of CQ entries, as sized by the kernel. -/
+@[extern "lean_io_uring_cq_entries"] opaque cqEntries (ring : @& Ring) : UInt32
+/-- The ring's own fd, e.g. for `Params.wqFd`. Owned by the ring: don't close it. -/
+@[extern "lean_io_uring_ring_fd"] opaque fd (ring : @& Ring) : Int32
+
+/-- `io_uring_enable_rings`: start a ring set up with `SetupFlags.rDisabled`.
+Until then, submitting fails with `EBADFD` — except on `sqpoll` rings, where
+submitting only publishes SQEs (no syscall) and they run once enabled. -/
+@[extern "lean_io_uring_enable"]
+opaque enable (ring : @& Ring) : IO Unit
+
+/-- `io_uring_get_events`: run deferred work so pending completions are posted.
+Needed before `peekCqe` on `deferTaskrun` rings (waiting does it implicitly). -/
+@[extern "lean_io_uring_get_events"]
+opaque getEvents (ring : @& Ring) : IO Unit
 
 /-- Queue a no-op. -/
 @[extern "lean_io_uring_prep_nop"]
