@@ -25,6 +25,8 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <lean/lean.h>
 #include <liburing.h>
@@ -39,7 +41,8 @@ _Static_assert(IORING_OP_NOP == 0 && IORING_OP_READV == 1 && IORING_OP_WRITEV ==
                IORING_OP_FALLOCATE == 17 && IORING_OP_OPENAT == 18 && IORING_OP_CLOSE == 19 &&
                IORING_OP_STATX == 21 && IORING_OP_READ == 22 && IORING_OP_WRITE == 23 &&
                IORING_OP_SEND == 26 && IORING_OP_RECV == 27 && IORING_OP_SHUTDOWN == 34 &&
-               IORING_OP_SOCKET == 45 && IORING_OP_BIND == 56 && IORING_OP_LISTEN == 57,
+               IORING_OP_SOCKET == 45 && IORING_OP_BIND == 56 && IORING_OP_LISTEN == 57 &&
+               IORING_OP_READ_FIXED == 4 && IORING_OP_WRITE_FIXED == 5,
                "Opcode constants in IoUring/Raw.lean");
 
 // Lean's `Statx.ofBytes?` decodes `struct statx` at these offsets.
@@ -60,7 +63,10 @@ enum {
   OP_WRITEV,  // obj: Array ByteArray, returned unchanged
   OP_STATX,   // obj: ByteArray holding a struct statx, size := sizeof on success
   OP_ACCEPT,  // obj: ByteArray holding the peer's sockaddr, size := addrlen on success
+  OP_SELECT,  // kernel-selected buffer from group `bgid`: copied out, then recycled
 };
+
+struct ring_s;
 
 typedef struct {
   uint64_t id;         // OpId: the kernel user_data
@@ -72,7 +78,21 @@ typedef struct {
   unsigned niov;
   struct __kernel_timespec ts;  // for timeout ops
   socklen_t addrlen;   // for accept: in/out length of the peer address buffer
+  struct ring_s *ring; // owning ring, once queued
+  int32_t bgid;        // provided-buffer group the op selects from, or -1
+  uint8_t fixed_buf;   // uses the ring's registered (fixed) buffers
+  uint8_t counted;     // counted in its ring's per-resource in-flight totals
 } op_t;
+
+// A provided buffer ring: `count` buffers of `size` bytes in ring-owned memory.
+typedef struct {
+  uint16_t bgid;
+  struct io_uring_buf_ring *br;
+  unsigned count, size;
+  void *mem;
+  size_t maplen;
+  size_t inflight;     // queued ops selecting from this group
+} bufring_t;
 
 // Open-addressing hash table id -> op_t*, linear probing, key 0 = empty.
 typedef struct {
@@ -82,9 +102,15 @@ typedef struct {
   size_t len;
 } optable_t;
 
-typedef struct {
+typedef struct ring_s {
   struct io_uring ring;
-  uint32_t features;   // IORING_FEAT_* reported by the kernel at setup
+  uint32_t features;
+  // Registered (fixed) buffers: ring-owned memory, `fbuf_count` x `fbuf_size`.
+  void *fbuf_mem;
+  size_t fbuf_count, fbuf_size, fbuf_maplen;
+  size_t fbuf_inflight;  // queued ops using fixed buffers
+  bufring_t *brs;        // provided buffer rings
+  size_t nbrs;   // IORING_FEAT_* reported by the kernel at setup
   optable_t ops;       // ops prepared but not yet completed
   uint64_t next_id;    // next OpId; starts at 1
   uint8_t chain_open;  // last prepared SQE has IOSQE_IO_LINK / IOSQE_IO_HARDLINK
@@ -152,10 +178,11 @@ static void optable_del(optable_t *t, uint64_t k) {
   t->vals[i] = NULL;
 }
 
-// SQE flags accepted from Lean. Others are rejected until their prerequisites
-// are bound: FIXED_FILE (registered files), BUFFER_SELECT (provided buffers),
-// CQE_SKIP_SUCCESS (would leave op records without a completion to free them).
-#define ALLOWED_SQE_FLAGS (IOSQE_IO_DRAIN | IOSQE_IO_LINK | IOSQE_IO_HARDLINK | IOSQE_ASYNC)
+// SQE flags accepted from Lean. BUFFER_SELECT is set by the shim itself (the
+// *Select preps), never by callers; CQE_SKIP_SUCCESS is rejected because it
+// would leave op records without a completion to free them.
+#define ALLOWED_SQE_FLAGS \
+  (IOSQE_FIXED_FILE | IOSQE_IO_DRAIN | IOSQE_IO_LINK | IOSQE_IO_HARDLINK | IOSQE_ASYNC)
 #define LINK_FLAGS (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)
 
 static lean_external_class *g_ring_class = NULL;
@@ -163,19 +190,37 @@ static lean_external_class *g_ring_class = NULL;
 static _Atomic size_t g_live_ops = 0;
 static pthread_once_t g_ring_class_once = PTHREAD_ONCE_INIT;
 
+static bufring_t *find_br(struct ring_s *r, int32_t bgid);
+
 static void op_release(op_t *op) {
   g_live_ops--;
+  if (op->counted) {
+    if (op->bgid >= 0) find_br(op->ring, op->bgid)->inflight--;
+    if (op->fixed_buf) op->ring->fbuf_inflight--;
+  }
   if (op->obj) lean_dec(op->obj);
   if (op->keep) lean_dec(op->keep);
   free(op->iov);
   free(op);
 }
 
+// Only called once no op can still touch ring-owned memory.
 static void ring_free(ring_t *r) {
-  io_uring_queue_exit(&r->ring);
+  for (size_t i = 0; i < r->nbrs; i++)
+    io_uring_free_buf_ring(&r->ring, r->brs[i].br, r->brs[i].count, r->brs[i].bgid);
+  io_uring_queue_exit(&r->ring);  // also unregisters files and buffers
+  for (size_t i = 0; i < r->nbrs; i++) munmap(r->brs[i].mem, r->brs[i].maplen);
+  free(r->brs);
+  if (r->fbuf_mem) munmap(r->fbuf_mem, r->fbuf_maplen);
   free(r->ops.keys);
   free(r->ops.vals);
   free(r);
+}
+
+static bufring_t *find_br(ring_t *r, int32_t bgid) {
+  for (size_t i = 0; i < r->nbrs; i++)
+    if (r->brs[i].bgid == bgid) return &r->brs[i];
+  return NULL;
 }
 
 // Release the records of SQEs the kernel has not consumed (from its SQ head
@@ -195,6 +240,24 @@ static void release_unconsumed(ring_t *r) {
   }
 }
 
+// Get an SQE, submitting pending ones first if the queue is full. With
+// SQPOLL the kernel thread consumes SQEs asynchronously, so also wait for
+// room. Returns NULL with *err set (positive errno) on failure.
+static struct io_uring_sqe *get_sqe_flush(ring_t *r, int *err) {
+  struct io_uring_sqe *sqe = io_uring_get_sqe(&r->ring);
+  if (sqe) return sqe;
+  int n = io_uring_submit(&r->ring);
+  if (n < 0) { *err = -n; return NULL; }
+  sqe = io_uring_get_sqe(&r->ring);
+  while (!sqe && (r->ring.flags & IORING_SETUP_SQPOLL)) {
+    int w = io_uring_sqring_wait(&r->ring);
+    if (w < 0 && w != -EINTR) { *err = -w; return NULL; }
+    sqe = io_uring_get_sqe(&r->ring);
+  }
+  if (!sqe) *err = EBUSY;
+  return sqe;
+}
+
 // Before freeing the ring, every in-flight op must complete: the kernel may
 // still be writing into a buffer we hold. Cancel them all and drain the CQ.
 // If that is impossible (the submit fails, e.g. a SINGLE_ISSUER ring dropped
@@ -204,16 +267,14 @@ static void release_unconsumed(ring_t *r) {
 static void ring_finalize(void *p) {
   ring_t *r = (ring_t *)p;
   if (r->ops.len > 0) {
-    struct io_uring_sqe *sqe = io_uring_get_sqe(&r->ring);
-    if (!sqe) {
-      io_uring_submit(&r->ring);
-      sqe = io_uring_get_sqe(&r->ring);
-    }
+    int e = 0;
+    struct io_uring_sqe *sqe = get_sqe_flush(r, &e);
     if (sqe) {
       io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ANY);
       io_uring_sqe_set_data64(sqe, 0);  // internal: no op record
     }
-    if (io_uring_submit(&r->ring) < 0) {
+    if (!sqe || io_uring_submit(&r->ring) < 0) {
+      // Without a queued cancel, pending ops may never complete: don't wait.
       if (!(r->ring.flags & IORING_SETUP_SQPOLL)) release_unconsumed(r);
       if (r->ops.len == 0) ring_free(r);
       return;
@@ -270,7 +331,7 @@ static op_t *op_new(uint64_t user_data, uint8_t kind, lean_object *obj, lean_obj
     *err = io_errno(ENOMEM);
     return NULL;
   }
-  *op = (op_t){ .user_data = user_data, .kind = kind, .obj = obj, .keep = keep };
+  *op = (op_t){ .user_data = user_data, .kind = kind, .obj = obj, .keep = keep, .bgid = -1 };
   g_live_ops++;
   return op;
 }
@@ -287,21 +348,16 @@ static struct io_uring_sqe *op_sqe(ring_t *r, op_t *op, uint8_t sqe_flags, lean_
   if (!sqe) {
     // Flushing in the middle of a linked chain would submit it without its tail.
     if (r->chain_open) { e = EBUSY; goto unregister; }
-    int n = io_uring_submit(&r->ring);
-    if (n < 0) { e = -n; goto unregister; }
-    sqe = io_uring_get_sqe(&r->ring);
-    // With SQPOLL the kernel thread consumes SQEs asynchronously: wait for room.
-    while (!sqe && (r->ring.flags & IORING_SETUP_SQPOLL)) {
-      int w = io_uring_sqring_wait(&r->ring);
-      if (w < 0 && w != -EINTR) { e = -w; goto unregister; }
-      sqe = io_uring_get_sqe(&r->ring);
-    }
-    if (!sqe) { e = EBUSY; goto unregister; }
+    if (!(sqe = get_sqe_flush(r, &e))) goto unregister;
   }
   // io_uring_prep_* helpers leave user_data and flags alone, so set them up front.
   io_uring_sqe_set_data64(sqe, op->id);
   io_uring_sqe_set_flags(sqe, sqe_flags);
   r->chain_open = (sqe_flags & LINK_FLAGS) != 0;
+  op->ring = r;
+  op->counted = 1;
+  if (op->bgid >= 0) find_br(r, op->bgid)->inflight++;
+  if (op->fixed_buf) r->fbuf_inflight++;
   return sqe;
 unregister:
   optable_del(&r->ops, op->id);
@@ -399,15 +455,34 @@ static lean_obj_res unknown_op_error(uint64_t ud) {
 // CQEs will follow for it (multishot). Returns NULL for internal CQEs, and
 // stores an IO error in *err for a completion whose id we never issued (or
 // already retired), which would indicate a bug in this shim.
+// For a completion that consumed a provided buffer: copy its data into a
+// fresh ByteArray and hand the buffer straight back to the kernel.
+static lean_object *select_buffers(ring_t *r, op_t *op, struct io_uring_cqe *cqe) {
+  if (!(cqe->flags & IORING_CQE_F_BUFFER)) return lean_mk_empty_array();
+  bufring_t *g = find_br(r, op->bgid);
+  unsigned bid = cqe->flags >> IORING_CQE_BUFFER_SHIFT;
+  char *addr = (char *)g->mem + (size_t)bid * g->size;
+  size_t n = cqe->res > 0 ? (size_t)cqe->res : 0;
+  if (n > g->size) n = g->size;
+  lean_object *data = lean_alloc_sarray(1, n, n);
+  memcpy(lean_sarray_cptr(data), addr, n);
+  io_uring_buf_ring_add(g->br, addr, g->size, (unsigned short)bid,
+                        io_uring_buf_ring_mask(g->count), 0);
+  io_uring_buf_ring_advance(g->br, 1);
+  return array1(data);
+}
+
 static lean_object *reap(ring_t *r, struct io_uring_cqe *cqe, lean_object **err) {
   op_t *op = optable_get(&r->ops, cqe->user_data);
   if (!op) {
     if (!internal_user_data(cqe->user_data)) *err = unknown_op_error(cqe->user_data);
     return NULL;
   }
-  if (cqe->flags & IORING_CQE_F_MORE)
-    return mk_cqe(op, cqe->res, cqe->flags, lean_mk_empty_array());
-  lean_object *res = mk_cqe(op, cqe->res, cqe->flags, take_buffers(op, cqe->res));
+  int more = (cqe->flags & IORING_CQE_F_MORE) != 0;
+  lean_object *bufs = op->kind == OP_SELECT ? select_buffers(r, op, cqe)
+                    : more ? lean_mk_empty_array() : take_buffers(op, cqe->res);
+  if (more) return mk_cqe(op, cqe->res, cqe->flags, bufs);
+  lean_object *res = mk_cqe(op, cqe->res, cqe->flags, bufs);
   optable_del(&r->ops, op->id);
   op_release(op);
   return res;
@@ -438,6 +513,10 @@ LEAN_EXPORT lean_obj_res lean_io_uring_queue_init_params(uint32_t entries, uint3
   r->ops = (optable_t){ NULL, NULL, 0, 0 };
   r->next_id = 1;
   r->chain_open = 0;
+  r->fbuf_mem = NULL;
+  r->fbuf_count = r->fbuf_size = r->fbuf_maplen = r->fbuf_inflight = 0;
+  r->brs = NULL;
+  r->nbrs = 0;
   struct io_uring_params p = {
     .flags = flags, .cq_entries = cq_entries, .sq_thread_cpu = sq_thread_cpu,
     .sq_thread_idle = sq_thread_idle, .wq_fd = wq_fd,
@@ -818,6 +897,272 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_shutdown(b_lean_obj_arg rg, uint32_t
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_shutdown(sqe, (int32_t)fd, (int)how);
+  RETURN_ID();
+}
+
+/* ---------- registered files ---------- */
+
+static int *fd_array(b_lean_obj_arg fds) {
+  size_t n = lean_array_size(fds);
+  int *a = malloc((n ? n : 1) * sizeof *a);
+  if (a)
+    for (size_t i = 0; i < n; i++) a[i] = (int32_t)lean_unbox_uint32(lean_array_get_core(fds, i));
+  return a;
+}
+
+// Ring.registerFiles (ring : @& Ring) (fds : @& Array Int32) : IO Unit
+LEAN_EXPORT lean_obj_res lean_io_uring_register_files(b_lean_obj_arg rg, b_lean_obj_arg fds, lean_obj_arg w) {
+  int *a = fd_array(fds);
+  if (!a) return io_errno(ENOMEM);
+  int e = io_uring_register_files(&ring_of(rg)->ring, a, (unsigned)lean_array_size(fds));
+  free(a);
+  return e < 0 ? io_errno(-e) : io_unit();
+}
+
+// Ring.registerFilesSparse (ring : @& Ring) (n : UInt32) : IO Unit
+LEAN_EXPORT lean_obj_res lean_io_uring_register_files_sparse(b_lean_obj_arg rg, uint32_t n, lean_obj_arg w) {
+  int e = io_uring_register_files_sparse(&ring_of(rg)->ring, n);
+  return e < 0 ? io_errno(-e) : io_unit();
+}
+
+// Ring.updateFiles (ring : @& Ring) (off : UInt32) (fds : @& Array Int32) : IO UInt32
+LEAN_EXPORT lean_obj_res lean_io_uring_update_files(b_lean_obj_arg rg, uint32_t off, b_lean_obj_arg fds,
+                                                    lean_obj_arg w) {
+  int *a = fd_array(fds);
+  if (!a) return io_errno(ENOMEM);
+  int n = io_uring_register_files_update(&ring_of(rg)->ring, off, a, (unsigned)lean_array_size(fds));
+  free(a);
+  return n < 0 ? io_errno(-n) : lean_io_result_mk_ok(lean_box_uint32((uint32_t)n));
+}
+
+// Ring.unregisterFiles (ring : @& Ring) : IO Unit
+LEAN_EXPORT lean_obj_res lean_io_uring_unregister_files(b_lean_obj_arg rg, lean_obj_arg w) {
+  int e = io_uring_unregister_files(&ring_of(rg)->ring);
+  return e < 0 ? io_errno(-e) : io_unit();
+}
+
+// Ring.prepOpenatDirect (ring : @& Ring) (dirfd : Int32) (path : String) (flags mode fileIndex : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_openat_direct(b_lean_obj_arg rg, uint32_t dirfd,
+                                                          lean_obj_arg path, uint32_t flags,
+                                                          uint32_t mode, uint32_t file_index,
+                                                          uint64_t user_data, uint8_t sqe_flags,
+                                                          lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, path)
+  SQE()
+  io_uring_prep_openat_direct(sqe, (int32_t)dirfd, lean_string_cstr(path), (int)flags,
+                              (mode_t)mode, file_index);
+  RETURN_ID();
+}
+
+// Ring.prepSocketDirect (ring : @& Ring) (domain type protocol fileIndex : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_socket_direct(b_lean_obj_arg rg, uint32_t domain,
+                                                          uint32_t type, uint32_t protocol,
+                                                          uint32_t file_index, uint64_t user_data,
+                                                          uint8_t sqe_flags, lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  SQE()
+  io_uring_prep_socket_direct(sqe, (int)domain, (int)type, (int)protocol, file_index, 0);
+  RETURN_ID();
+}
+
+// Ring.prepAcceptDirect (ring : @& Ring) (fd : Int32) (flags fileIndex : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_accept_direct(b_lean_obj_arg rg, uint32_t fd, uint32_t flags,
+                                                          uint32_t file_index, uint64_t user_data,
+                                                          uint8_t sqe_flags, lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  SQE()
+  io_uring_prep_accept_direct(sqe, (int32_t)fd, NULL, NULL, (int)flags, file_index);
+  RETURN_ID();
+}
+
+// Ring.prepCloseDirect (ring : @& Ring) (fileIndex : UInt32) (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_close_direct(b_lean_obj_arg rg, uint32_t file_index,
+                                                         uint64_t user_data, uint8_t sqe_flags,
+                                                         lean_obj_arg w) {
+  BEGIN(OP_PLAIN, NULL, NULL)
+  SQE()
+  io_uring_prep_close_direct(sqe, file_index);
+  RETURN_ID();
+}
+
+/* ---------- registered (fixed) buffers ---------- */
+
+static void *map_anon(size_t len, size_t *maplen) {
+  size_t page = 4096;
+  long sz = sysconf(_SC_PAGESIZE);
+  if (sz > 0) page = (size_t)sz;
+  *maplen = (len + page - 1) / page * page;
+  void *m = mmap(NULL, *maplen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return m == MAP_FAILED ? NULL : m;
+}
+
+// Ring.registerBuffers (ring : @& Ring) (count size : UInt32) : IO Unit
+// Allocates `count` ring-owned buffers of `size` bytes and registers them.
+LEAN_EXPORT lean_obj_res lean_io_uring_register_buffers(b_lean_obj_arg rg, uint32_t count, uint32_t size,
+                                                        lean_obj_arg w) {
+  ring_t *r = ring_of(rg);
+  if (r->fbuf_mem) return io_errno(EBUSY);
+  if (count == 0 || size == 0 || count > (1u << 14) || size > (1u << 30)) return io_errno(EINVAL);
+  size_t maplen;
+  char *mem = map_anon((size_t)count * size, &maplen);
+  if (!mem) return io_errno(ENOMEM);
+  struct iovec *iov = malloc(count * sizeof *iov);
+  if (!iov) { munmap(mem, maplen); return io_errno(ENOMEM); }
+  for (uint32_t i = 0; i < count; i++) iov[i] = (struct iovec){ mem + (size_t)i * size, size };
+  int e = io_uring_register_buffers(&r->ring, iov, count);
+  free(iov);
+  if (e < 0) { munmap(mem, maplen); return io_errno(-e); }
+  r->fbuf_mem = mem;
+  r->fbuf_count = count;
+  r->fbuf_size = size;
+  r->fbuf_maplen = maplen;
+  return io_unit();
+}
+
+// Ring.unregisterBuffers (ring : @& Ring) : IO Unit   -- EBUSY while fixed-buffer ops are queued
+LEAN_EXPORT lean_obj_res lean_io_uring_unregister_buffers(b_lean_obj_arg rg, lean_obj_arg w) {
+  ring_t *r = ring_of(rg);
+  if (!r->fbuf_mem) return io_errno(ENXIO);
+  if (r->fbuf_inflight) return io_errno(EBUSY);
+  int e = io_uring_unregister_buffers(&r->ring);
+  if (e < 0) return io_errno(-e);
+  munmap(r->fbuf_mem, r->fbuf_maplen);
+  r->fbuf_mem = NULL;
+  r->fbuf_count = r->fbuf_size = r->fbuf_maplen = 0;
+  return io_unit();
+}
+
+// Pointer to bytes [off, off+len) of fixed buffer idx, or NULL if out of range.
+static char *fbuf_range(ring_t *r, uint32_t idx, uint32_t off, uint32_t len) {
+  if (!r->fbuf_mem || idx >= r->fbuf_count || (uint64_t)off + len > r->fbuf_size) return NULL;
+  return (char *)r->fbuf_mem + (size_t)idx * r->fbuf_size + off;
+}
+
+// Ring.fixedBufferRead (ring : @& Ring) (idx off len : UInt32) : IO ByteArray
+LEAN_EXPORT lean_obj_res lean_io_uring_fixed_buffer_read(b_lean_obj_arg rg, uint32_t idx, uint32_t off,
+                                                         uint32_t len, lean_obj_arg w) {
+  char *p = fbuf_range(ring_of(rg), idx, off, len);
+  if (!p) return io_errno(EINVAL);
+  lean_object *b = lean_alloc_sarray(1, len, len);
+  memcpy(lean_sarray_cptr(b), p, len);
+  return lean_io_result_mk_ok(b);
+}
+
+// Ring.fixedBufferWrite (ring : @& Ring) (idx off : UInt32) (data : @& ByteArray) : IO Unit
+LEAN_EXPORT lean_obj_res lean_io_uring_fixed_buffer_write(b_lean_obj_arg rg, uint32_t idx, uint32_t off,
+                                                          b_lean_obj_arg data, lean_obj_arg w) {
+  size_t n = lean_sarray_size(data);
+  if (n > UINT32_MAX) return io_errno(EINVAL);
+  char *p = fbuf_range(ring_of(rg), idx, off, (uint32_t)n);
+  if (!p) return io_errno(EINVAL);
+  memcpy(p, lean_sarray_cptr(data), n);
+  return io_unit();
+}
+
+// Ring.prepReadFixed / prepWriteFixed (ring : @& Ring) (fd : Int32) (bufIndex bufOffset len : UInt32)
+//   (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+#define FIXED_RW(name, prep)                                                                     \
+  LEAN_EXPORT lean_obj_res name(b_lean_obj_arg rg, uint32_t fd, uint32_t idx, uint32_t boff,      \
+                                uint32_t len, uint64_t offset, uint64_t user_data,               \
+                                uint8_t sqe_flags, lean_obj_arg w) {                             \
+    char *p = fbuf_range(ring_of(rg), idx, boff, len);                                           \
+    if (!p) return io_errno(EINVAL);                                                             \
+    BEGIN(OP_PLAIN, NULL, NULL)                                                                  \
+    op->fixed_buf = 1;                                                                           \
+    SQE()                                                                                        \
+    prep(sqe, (int32_t)fd, p, len, offset, (int)idx);                                            \
+    RETURN_ID();                                                                                 \
+  }
+FIXED_RW(lean_io_uring_prep_read_fixed, io_uring_prep_read_fixed)
+FIXED_RW(lean_io_uring_prep_write_fixed, io_uring_prep_write_fixed)
+
+/* ---------- provided buffer rings ---------- */
+
+// Ring.setupBufRing (ring : @& Ring) (bgid : UInt16) (count size : UInt32) : IO Unit
+// `count` (a power of two, at most 32768) ring-owned buffers of `size` bytes.
+LEAN_EXPORT lean_obj_res lean_io_uring_setup_buf_ring(b_lean_obj_arg rg, uint16_t bgid, uint32_t count,
+                                                      uint32_t size, lean_obj_arg w) {
+  ring_t *r = ring_of(rg);
+  if (find_br(r, bgid)) return io_errno(EEXIST);
+  if (count == 0 || count > 32768 || (count & (count - 1)) || size == 0 || size > (1u << 30))
+    return io_errno(EINVAL);
+  bufring_t *brs = realloc(r->brs, (r->nbrs + 1) * sizeof *brs);
+  if (!brs) return io_errno(ENOMEM);
+  r->brs = brs;
+  size_t maplen;
+  char *mem = map_anon((size_t)count * size, &maplen);
+  if (!mem) return io_errno(ENOMEM);
+  int e = 0;
+  struct io_uring_buf_ring *br = io_uring_setup_buf_ring(&r->ring, count, bgid, 0, &e);
+  if (!br) { munmap(mem, maplen); return io_errno(-e); }
+  for (uint32_t i = 0; i < count; i++)
+    io_uring_buf_ring_add(br, mem + (size_t)i * size, size, (unsigned short)i,
+                          io_uring_buf_ring_mask(count), (int)i);
+  io_uring_buf_ring_advance(br, (int)count);
+  r->brs[r->nbrs++] = (bufring_t){ bgid, br, count, size, mem, maplen, 0 };
+  return io_unit();
+}
+
+// Ring.freeBufRing (ring : @& Ring) (bgid : UInt16) : IO Unit   -- EBUSY while ops select from it
+LEAN_EXPORT lean_obj_res lean_io_uring_free_buf_ring(b_lean_obj_arg rg, uint16_t bgid, lean_obj_arg w) {
+  ring_t *r = ring_of(rg);
+  bufring_t *g = find_br(r, bgid);
+  if (!g) return io_errno(ENOENT);
+  if (g->inflight) return io_errno(EBUSY);
+  int e = io_uring_free_buf_ring(&r->ring, g->br, g->count, g->bgid);
+  if (e < 0) return io_errno(-e);
+  munmap(g->mem, g->maplen);
+  *g = r->brs[--r->nbrs];
+  return io_unit();
+}
+
+static inline void select_group(struct io_uring_sqe *sqe, uint16_t bgid) {
+  sqe->flags |= IOSQE_BUFFER_SELECT;
+  sqe->buf_group = bgid;
+}
+
+#define SELECT_BEGIN()                                    \
+  if (!find_br(ring_of(rg), bgid)) return io_errno(ENOENT); \
+  BEGIN(OP_SELECT, NULL, NULL)                            \
+  op->bgid = bgid;
+
+// Ring.prepReadSelect (ring : @& Ring) (fd : Int32) (bgid : UInt16) (nbytes : UInt32) (offset : UInt64)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_read_select(b_lean_obj_arg rg, uint32_t fd, uint16_t bgid,
+                                                        uint32_t nbytes, uint64_t offset,
+                                                        uint64_t user_data, uint8_t sqe_flags,
+                                                        lean_obj_arg w) {
+  SELECT_BEGIN()
+  SQE()
+  io_uring_prep_read(sqe, (int32_t)fd, NULL, nbytes, offset);
+  select_group(sqe, bgid);
+  RETURN_ID();
+}
+
+// Ring.prepRecvSelect (ring : @& Ring) (fd : Int32) (bgid : UInt16) (flags : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_recv_select(b_lean_obj_arg rg, uint32_t fd, uint16_t bgid,
+                                                        uint32_t flags, uint64_t user_data,
+                                                        uint8_t sqe_flags, lean_obj_arg w) {
+  SELECT_BEGIN()
+  SQE()
+  io_uring_prep_recv(sqe, (int32_t)fd, NULL, 0, (int)flags);
+  select_group(sqe, bgid);
+  RETURN_ID();
+}
+
+// Ring.prepRecvMultishot (ring : @& Ring) (fd : Int32) (bgid : UInt16) (flags : UInt32)
+//   (userData : UInt64) (sqeFlags : UInt8) : IO OpId
+LEAN_EXPORT lean_obj_res lean_io_uring_prep_recv_multishot(b_lean_obj_arg rg, uint32_t fd, uint16_t bgid,
+                                                           uint32_t flags, uint64_t user_data,
+                                                           uint8_t sqe_flags, lean_obj_arg w) {
+  SELECT_BEGIN()
+  SQE()
+  io_uring_prep_recv_multishot(sqe, (int32_t)fd, NULL, 0, (int)flags);
+  select_group(sqe, bgid);
   RETURN_ID();
 }
 

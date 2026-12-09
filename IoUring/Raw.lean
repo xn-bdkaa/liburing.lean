@@ -43,10 +43,13 @@ def currentPos : UInt64 := UInt64.ofNat (2^64 - 1)
 
 /-!
 Per-SQE flags (`IOSQE_*`), the last argument of every `prep*`.
-Only these are accepted for now; others fail with `EINVAL` until the features
-they depend on are bound (`FIXED_FILE`, `BUFFER_SELECT`, `CQE_SKIP_SUCCESS`).
+`BUFFER_SELECT` is set by the `*Select` preps themselves, and
+`CQE_SKIP_SUCCESS` is not supported; passing either fails with `EINVAL`.
 -/
 namespace SqeFlags
+/-- The op's `fd` argument is an index into the ring's registered files
+(`Ring.registerFiles`), not a regular descriptor. -/
+def fixedFile  : UInt8 := 0x01
 /-- Start only after all previously submitted SQEs have completed. -/
 def ioDrain    : UInt8 := 0x02
 /-- Link the next SQE: it starts after this one completes, and is cancelled
@@ -264,6 +267,8 @@ end ShutdownHow
 
 /-! CQE flags (`IORING_CQE_F_*`) found in `Cqe.flags`. -/
 namespace CqeFlags
+/-- The op consumed a provided buffer (`*Select` ops); its data is in `Cqe.buffers`. -/
+def buffer       : UInt32 := 0x01
 /-- More completions will follow for this op (multishot). -/
 def more         : UInt32 := 0x02
 /-- After a socket receive: more data is waiting on the socket. -/
@@ -277,6 +282,8 @@ def nop : UInt8 := 0
 def readv : UInt8 := 1
 def writev : UInt8 := 2
 def fsync : UInt8 := 3
+def readFixed : UInt8 := 4
+def writeFixed : UInt8 := 5
 def timeout : UInt8 := 11
 def timeoutRemove : UInt8 := 12
 def accept : UInt8 := 13
@@ -358,6 +365,10 @@ def ofBytes? (b : ByteArray) : Option SockAddr :=
   | _, _ => none
 
 end SockAddr
+
+/-- For direct-descriptor ops (`prepOpenatDirect`, …): let the kernel pick a
+free slot in the registered file table; `Cqe.res` is then the slot index. -/
+def fileIndexAlloc : UInt32 := 0xFFFFFFFF
 
 /-! ## Setup -/
 
@@ -655,6 +666,128 @@ opaque prepRecv (ring : @& Ring) (fd : Int32) (buf : ByteArray) (nbytes : UInt32
 /-- Queue `shutdown(fd, how)` (`ShutdownHow`). -/
 @[extern "lean_io_uring_prep_shutdown"]
 opaque prepShutdown (ring : @& Ring) (fd : Int32) (how : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-! ### Registered files
+
+A ring can hold a table of registered files. Ops address them by slot index
+with `SqeFlags.fixedFile`, avoiding per-op file lookups. "Direct" ops create
+descriptors straight into a slot (no regular fd). The kernel validates slot
+indices (`-EBADF` for an empty or out-of-range slot). -/
+
+/-- `io_uring_register_files`: register `fds` as slots `0 … fds.size - 1`.
+The ring holds its own references: closing the original fds is fine. -/
+@[extern "lean_io_uring_register_files"]
+opaque registerFiles (ring : @& Ring) (fds : @& Array Int32) : IO Unit
+
+/-- `io_uring_register_files_sparse`: register `n` empty slots. -/
+@[extern "lean_io_uring_register_files_sparse"]
+opaque registerFilesSparse (ring : @& Ring) (n : UInt32) : IO Unit
+
+/-- `io_uring_register_files_update`: replace slots `off …` with `fds`
+(`-1` clears a slot). Returns the number of slots updated. -/
+@[extern "lean_io_uring_update_files"]
+opaque updateFiles (ring : @& Ring) (off : UInt32) (fds : @& Array Int32) : IO UInt32
+
+/-- `io_uring_unregister_files`: drop the whole file table. -/
+@[extern "lean_io_uring_unregister_files"]
+opaque unregisterFiles (ring : @& Ring) : IO Unit
+
+/-- Queue `openat` into registered-file slot `fileIndex` (or `fileIndexAlloc`). -/
+@[extern "lean_io_uring_prep_openat_direct"]
+opaque prepOpenatDirect (ring : @& Ring) (dirfd : Int32) (path : String) (flags mode : UInt32)
+  (fileIndex : UInt32) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `socket` into registered-file slot `fileIndex` (or `fileIndexAlloc`). -/
+@[extern "lean_io_uring_prep_socket_direct"]
+opaque prepSocketDirect (ring : @& Ring) (domain type protocol : UInt32) (fileIndex : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue `accept` of a connection into registered-file slot `fileIndex`
+(or `fileIndexAlloc`). `fd` is the listening socket (a slot with `fixedFile`). -/
+@[extern "lean_io_uring_prep_accept_direct"]
+opaque prepAcceptDirect (ring : @& Ring) (fd : Int32) (flags : UInt32) (fileIndex : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue closing registered-file slot `fileIndex`. -/
+@[extern "lean_io_uring_prep_close_direct"]
+opaque prepCloseDirect (ring : @& Ring) (fileIndex : UInt32) (userData : UInt64)
+  (sqeFlags : UInt8 := 0) : IO OpId
+
+/-! ### Registered (fixed) buffers
+
+`registerBuffers count size` allocates `count` buffers of `size` bytes that
+the *ring owns* and registers them with the kernel, which pins them so fixed
+ops skip per-op page mapping. The kernel may write into a buffer whenever a
+fixed read on it is in flight, so Lean code never holds this memory directly:
+data moves in and out with `fixedBufferWrite` / `fixedBufferRead` (copies).
+Every index/offset/length is bounds-checked (`EINVAL`), and the buffers
+cannot be unregistered while a fixed op is queued (`EBUSY`). -/
+
+/-- Allocate and register `count` ring-owned buffers of `size` bytes each.
+One set per ring (`EBUSY` if already registered). -/
+@[extern "lean_io_uring_register_buffers"]
+opaque registerBuffers (ring : @& Ring) (count size : UInt32) : IO Unit
+
+/-- Unregister and free the fixed buffers (`EBUSY` while fixed ops are queued). -/
+@[extern "lean_io_uring_unregister_buffers"]
+opaque unregisterBuffers (ring : @& Ring) : IO Unit
+
+/-- Copy `len` bytes at `off` out of fixed buffer `idx`. -/
+@[extern "lean_io_uring_fixed_buffer_read"]
+opaque fixedBufferRead (ring : @& Ring) (idx off len : UInt32) : IO ByteArray
+
+/-- Copy `data` into fixed buffer `idx` at `off`. -/
+@[extern "lean_io_uring_fixed_buffer_write"]
+opaque fixedBufferWrite (ring : @& Ring) (idx off : UInt32) (data : @& ByteArray) : IO Unit
+
+/-- Queue a read of `len` bytes from `fd` at `offset` into fixed buffer
+`bufIndex` at `bufOffset`. Read the data with `fixedBufferRead`. -/
+@[extern "lean_io_uring_prep_read_fixed"]
+opaque prepReadFixed (ring : @& Ring) (fd : Int32) (bufIndex bufOffset len : UInt32)
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue a write of `len` bytes from fixed buffer `bufIndex` at `bufOffset`
+to `fd` at `offset`. -/
+@[extern "lean_io_uring_prep_write_fixed"]
+opaque prepWriteFixed (ring : @& Ring) (fd : Int32) (bufIndex bufOffset len : UInt32)
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-! ### Provided buffer rings
+
+A buffer group `bgid` is a ring-owned pool of `count` buffers of `size`
+bytes that the kernel picks from when data actually arrives, so idle reads
+hold no memory and one multishot `recv` can deliver many messages.
+Completions of `*Select` ops carry `CqeFlags.buffer`; the shim copies the
+data into `Cqe.buffers` and immediately returns the buffer to the pool. An op
+finding the pool empty fails with `-ENOBUFS` (a multishot op then stops).
+A group cannot be freed while ops select from it (`EBUSY`). -/
+
+/-- Create buffer group `bgid` with `count` (a power of two, ≤ 32768)
+ring-owned buffers of `size` bytes. -/
+@[extern "lean_io_uring_setup_buf_ring"]
+opaque setupBufRing (ring : @& Ring) (bgid : UInt16) (count size : UInt32) : IO Unit
+
+/-- Free buffer group `bgid` (`ENOENT` if none, `EBUSY` while ops select from it). -/
+@[extern "lean_io_uring_free_buf_ring"]
+opaque freeBufRing (ring : @& Ring) (bgid : UInt16) : IO Unit
+
+/-- Queue a read of up to `nbytes` (0: a whole buffer) from `fd` at `offset`
+into a buffer picked from group `bgid`. -/
+@[extern "lean_io_uring_prep_read_select"]
+opaque prepReadSelect (ring : @& Ring) (fd : Int32) (bgid : UInt16) (nbytes : UInt32)
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue a `recv` into a buffer picked from group `bgid`. -/
+@[extern "lean_io_uring_prep_recv_select"]
+opaque prepRecvSelect (ring : @& Ring) (fd : Int32) (bgid : UInt16) (flags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
+
+/-- Queue a multishot `recv`: one completion per chunk received, each with
+its data copied out of a buffer from group `bgid`, flagged `CqeFlags.more`
+while armed. Ends on EOF (`res = 0`), error, an empty pool, or `prepCancel`. -/
+@[extern "lean_io_uring_prep_recv_multishot"]
+opaque prepRecvMultishot (ring : @& Ring) (fd : Int32) (bgid : UInt16) (flags : UInt32 := 0)
   (userData : UInt64) (sqeFlags : UInt8 := 0) : IO OpId
 
 /-- Whether the running kernel supports `opcode` (`Opcode.*`). -/

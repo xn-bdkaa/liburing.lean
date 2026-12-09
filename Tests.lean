@@ -64,8 +64,9 @@ def expect (cond : Bool) (msg : String) : IO Unit :=
 def showBytes (b : ByteArray) : String :=
   if b.size ≤ 16 then toString b.toList else s!"<{b.size} bytes>"
 
-def runProperty (env : Env) (p : Property) (iters baseSeed : Nat) (fixedSize : Option Nat) :
-    IO Bool := do
+def runProperty (env : Env) (p : Property) (iters baseSeed : Nat) (fixedSize : Option Nat)
+    (verbose := false) : IO Bool := do
+  IO.eprintln s!"… {p.name}"   -- stderr is unbuffered: shows which property is running
   if let some why ← p.skip? env then
     IO.println s!"- {p.name}: skipped ({why})"
     return true
@@ -73,6 +74,7 @@ def runProperty (env : Env) (p : Property) (iters baseSeed : Nat) (fixedSize : O
     let seed := baseSeed + i
     let size := fixedSize.getD (1 + i * (maxSize - 1) / max 1 (iters - 1))
     let (desc, check) := Gen.run (p.gen env size) seed
+    if verbose then IO.eprintln s!"  [{p.name} seed={seed} size={size}] {desc}"
     let live ← liveOpRecords
     -- every case must leave no op records behind (rings it created are gone by now)
     let check := do
@@ -85,6 +87,7 @@ def runProperty (env : Env) (p : Property) (iters baseSeed : Nat) (fixedSize : O
       IO.eprintln s!"✗ {p.name}: {e}\n    case: {desc}\n    replay: SEED={seed} ITERS=1 SIZE={size} lake test -- {p.name}"
       return false
   IO.println s!"✓ {p.name} ({iters} cases)"
+  (← IO.getStdout).flush   -- progress stays visible even if a later property hangs
   return true
 
 /-! ## Helpers -/
@@ -437,8 +440,8 @@ def chainOverflow : Property where
 def badSqeFlags : Property where
   name := "bad-sqe-flags"
   gen _ _ := do
-    let bad : Array UInt8 := #[0x01, 0x20, 0x40, 0x80]
-    let f := bad[← Gen.nat 0 3]! ||| (← Gen.nat 0 0x1f).toUInt8
+    let bad : Array UInt8 := #[0x20, 0x40, 0x80]  -- BUFFER_SELECT, CQE_SKIP_SUCCESS, unknown
+    let f := bad[← Gen.nat 0 2]! ||| (← Gen.nat 0 0x1f).toUInt8
     let isRead ← Gen.bool
     return (s!"flags {f}, {if isRead then "read" else "nop"}", do
       let ring ← Ring.init 4
@@ -1057,13 +1060,256 @@ def dropDisabledRing : Property where
     let k ← Gen.nat 0 4
     return (s!"{k} queued ops", dropDisabled k)
 
+/-! ### Registration -/
+
+def enobufs : Int32 := -105
+def ebadfNeg : Int32 := -Errno.ebadf
+
+/-- Expect `act` to throw. -/
+def expectThrows (act : IO α) (msg : String) : IO Unit := do
+  expect ((← act.toBaseIO) matches .error _) msg
+
+/--
+Registered files: a file put in a slot (opened directly into a sparse table,
+or registered from a regular fd that is then closed) is usable through
+`fixedFile` for writes and reads. Out-of-range and cleared slots fail with
+`-EBADF`.
+-/
+def fixedFiles : Property where
+  name := "fixed-files"
+  gen env size := do
+    let n ← Gen.nat 1 8
+    let sparse ← Gen.bool
+    let data ← Gen.bytes (← Gen.nat 1 (size * 64))
+    return (s!"{n} slots, {if sparse then "sparse + openat direct" else "registered fd"}, {data.size} bytes", do
+      let ring ← Ring.init 8
+      let path ← unixPath env "fixed-file"
+      let slot ← if sparse then do
+          ring.registerFilesSparse n.toUInt32
+          discard <| ring.prepOpenatDirect atFdcwd path
+            (OpenFlags.rdwr ||| OpenFlags.creat ||| OpenFlags.trunc) 0o600 fileIndexAlloc 0
+          (← ring.run1).check
+        else do
+          let fd ← openFile env "fixed-file"
+          ring.registerFiles ((Array.replicate n (-1 : Int32)).set! (n - 1) fd)
+          closeFd env fd   -- the table holds its own reference
+          pure (n - 1).toUInt32
+      expect (slot.toNat < n) s!"slot {slot} of {n}"
+      let s := slot.toInt32
+      discard <| ring.prepWrite s data 0 1 SqeFlags.fixedFile
+      expect ((← (← ring.run1).check).toNat == data.size) "short write through slot"
+      discard <| ring.prepRead s (ByteArray.emptyWithCapacity data.size) data.size.toUInt32 0 2
+        SqeFlags.fixedFile
+      let c ← ring.run1
+      expect (c.buffer?.map (·.data) == some data.data) "read through slot differs"
+      discard <| ring.prepRead n.toInt32 .empty 8 0 3 SqeFlags.fixedFile
+      expect ((← ring.run1).res == ebadfNeg) "out-of-range slot accepted"
+      if sparse then
+        discard <| ring.prepCloseDirect slot 4
+        discard (← ring.run1).check
+      else
+        expect ((← ring.updateFiles slot #[-1]) == 1) "update did not clear the slot"
+      discard <| ring.prepRead s .empty 8 0 5 SqeFlags.fixedFile
+      expect ((← ring.run1).res == ebadfNeg) "cleared slot still usable"
+      ring.unregisterFiles)
+
+/-- `accept` straight into a registered-file slot gives a connection usable
+through that slot; `socket` can also create directly into a slot. -/
+def directAccept : Property where
+  name := "direct-accept"
+  skip? := needsBindListen
+  gen env size := do
+    let data ← Gen.bytes (← Gen.nat 1 (size * 64))
+    return (s!"{data.size} bytes", withFds env fun fds => do
+      let addr := SockAddr.unix (← unixPath env "direct.sock")
+      let lfd ← listenOn env fds addr
+      let ring ← Ring.init 8
+      ring.registerFilesSparse 4
+      let acc ← ring.prepAcceptDirect lfd 0 fileIndexAlloc 0
+      discard ring.submit
+      let cfd ← newSocket env fds AddressFamily.unix
+      discard <| run env (env.ring.prepConnect cfd addr 0)
+      let c ← ring.waitCqe
+      expect (c.opId == acc) s!"{repr c}"
+      let slot ← c.check
+      discard <| ring.prepSend slot.toInt32 data MsgFlags.nosignal 0 SqeFlags.fixedFile
+      expect ((← (← ring.run1).check).toNat == data.size) "short send through slot"
+      let got ← recvExactly env cfd data.size
+      expect (got.data == data.data) "bytes differ"
+      discard <| ring.prepSocketDirect AddressFamily.unix SockType.stream 0 fileIndexAlloc 0
+      let s2 ← (← ring.run1).check
+      expect (s2 != slot && s2 < 4) s!"socket slot {s2}"
+      for sl in [slot, s2] do
+        discard <| ring.prepCloseDirect sl 0
+        discard (← ring.run1).check)
+
+/--
+Fixed buffers: bytes put into one buffer reach a file through `writeFixed`
+and come back into another buffer through `readFixed`. Out-of-range buffer
+indices, offsets and lengths are rejected before anything is queued.
+-/
+def fixedBuffers : Property where
+  name := "fixed-buffers"
+  gen env size := do
+    let count ← Gen.nat 1 8
+    let bsize ← Gen.nat 1 (size * 64)
+    let wi ← Gen.nat 0 (count - 1)
+    let woff ← Gen.nat 0 (bsize - 1)
+    let data ← Gen.bytes (← Gen.nat 1 (bsize - woff))
+    let ri ← Gen.nat 0 (count - 1)
+    let roff ← Gen.nat 0 (bsize - data.size)
+    let fileOff ← Gen.nat 0 256
+    let bad ← Gen.nat 0 4
+    return (s!"{count}×{bsize}: write buf {wi}@{woff}+{data.size} → file@{fileOff} → buf {ri}@{roff}, bad access {bad}",
+      withFile env "fixed-buf" fun fd => do
+        let ring ← Ring.init 8
+        ring.registerBuffers count.toUInt32 bsize.toUInt32
+        expectThrows (ring.registerBuffers 1 1) "registered buffers twice"
+        let len := data.size.toUInt32
+        ring.fixedBufferWrite wi.toUInt32 woff.toUInt32 data
+        discard <| ring.prepWriteFixed fd wi.toUInt32 woff.toUInt32 len fileOff.toUInt64 1
+        expect ((← (← ring.run1).check) == len) "short fixed write"
+        discard <| ring.prepReadFixed fd ri.toUInt32 roff.toUInt32 len fileOff.toUInt64 2
+        expect ((← (← ring.run1).check) == len) "short fixed read"
+        let got ← ring.fixedBufferRead ri.toUInt32 roff.toUInt32 len
+        expect (got.data == data.data) "fixed buffer round trip differs"
+        let (c, b) := (count.toUInt32, bsize.toUInt32)
+        expectThrows (match bad with
+          | 0 => discard <| ring.prepReadFixed fd c 0 1 0 0
+          | 1 => discard <| ring.prepWriteFixed fd 0 b 1 0 0
+          | 2 => discard <| ring.prepReadFixed fd 0 0 (b + 1) 0 0
+          | 3 => discard <| ring.fixedBufferRead 0 1 b
+          | _ => ring.fixedBufferWrite c 0 (ByteArray.mk #[1])) "out-of-range access accepted"
+        expect ((← ring.inflight) == 0) "a rejected op was queued"
+        ring.unregisterBuffers
+        expectThrows (ring.prepReadFixed fd 0 0 1 0 0) "fixed read after unregister")
+
+/-- Fixed buffers cannot be unregistered while a fixed read is pending on
+them; once it is cancelled, they can. -/
+def fixedBufferBusy : Property where
+  name := "fixed-buffer-busy"
+  gen env _ := do
+    let n ← Gen.nat 1 4
+    return (s!"{n} pending fixed reads", withFifo env fun fd => do
+      let ring ← Ring.init 8
+      ring.registerBuffers n.toUInt32 64
+      for i in [0:n] do discard <| ring.prepReadFixed fd i.toUInt32 0 64 currentPos i.toUInt64
+      discard ring.submit
+      expectThrows ring.unregisterBuffers "unregistered while fixed reads are pending"
+      let cancel ← ring.prepCancel ⟨0⟩ (CancelFlags.any ||| CancelFlags.all) 0
+      for c in ← submitReap ring (n + 1) do
+        if c.opId != cancel then expect (c.res == ecanceled) s!"read res {c.res}"
+      ring.unregisterBuffers)
+
+def genPow2 (maxLog : Nat) : Gen Nat := return 2 ^ (← Gen.nat 0 maxLog)
+
+/--
+A multishot `recv` over a buffer ring delivers every chunk sent, in order,
+with each completion's data copied out and the buffer recycled, so far more
+data than the pool holds flows through it. The group cannot be freed while
+the recv is armed; EOF ends it, after which it can.
+-/
+def bufRingRecv : Property where
+  name := "buf-ring-recv"
+  skip? := needsBindListen
+  gen env _ := do
+    let count ← genPow2 4
+    let bsize ← Gen.nat 8 256
+    let mut chunks := #[]
+    for _ in [0:← Gen.nat 1 8] do chunks := chunks.push (← Gen.bytes (← Gen.nat 1 (count * bsize)))
+    return (s!"{count}×{bsize} pool, chunks {chunks.map (·.size)}", withFds env fun fds => do
+      let addr := SockAddr.unix (← unixPath env "bufring.sock")
+      let lfd ← listenOn env fds addr
+      let (cfd, sfd, _) ← connectPair env fds lfd addr
+      let ring ← Ring.init 8
+      ring.setupBufRing 7 count.toUInt32 bsize.toUInt32
+      let ms ← ring.prepRecvMultishot sfd 7 0 0
+      discard ring.submit
+      expectThrows (ring.freeBufRing 7) "freed a group while a recv selects from it"
+      let mut got := ByteArray.empty
+      let mut sent := 0
+      let mut cqes := 0
+      for ch in chunks do
+        sendAll env cfd ch   -- on env.ring; this ring only carries the recv
+        sent := sent + ch.size
+        while got.size < sent do
+          let c ← ring.waitCqe
+          expect (c.opId == ms) s!"unexpected {repr c}"
+          discard c.check
+          expect (c.flags &&& CqeFlags.more != 0 && c.flags &&& CqeFlags.buffer != 0) s!"flags {c.flags}"
+          got := got ++ c.buffers[0]!
+          cqes := cqes + 1
+      expect (got.data == (concatAll chunks).data) "received bytes differ"
+      discard <| run env (env.ring.prepShutdown cfd ShutdownHow.wr 0)
+      let c ← ring.waitCqe
+      expect (c.opId == ms && c.res == 0 && c.flags &&& CqeFlags.more == 0) s!"end of stream: {repr c}"
+      ring.freeBufRing 7)
+
+/--
+Reads that select buffers return file data copied out of the pool. With
+`count + 1` reads in one batch and nothing reaped in between, exactly one
+finds the pool empty (`-ENOBUFS`). Misuse of groups is rejected.
+-/
+def bufRingSelect : Property where
+  name := "buf-ring-select"
+  gen env size := do
+    let count ← genPow2 3
+    let bsize ← Gen.nat 1 (size * 16)
+    let data ← Gen.bytes (← Gen.nat 1 (size * 64))
+    let mut reads := #[]
+    for _ in [0:count + 1] do reads := reads.push (← Gen.nat 0 (data.size - 1), ← Gen.nat 0 bsize)
+    return (s!"{count}×{bsize} pool, file {data.size}, reads {reads}", withFile env "select" fun fd => do
+      writeAll env fd 0 data
+      let ring ← Ring.init 16
+      ring.setupBufRing 3 count.toUInt32 bsize.toUInt32
+      expectThrows (ring.setupBufRing 3 1 1) "created group 3 twice"
+      expectThrows (ring.setupBufRing 4 3 1) "accepted a non-power-of-two pool"
+      expectThrows (ring.prepReadSelect fd 9 0 0 0) "selected from a missing group"
+      for h : i in [0:reads.size] do
+        let (off, n) := reads[i]
+        discard <| ring.prepReadSelect fd 3 n.toUInt32 off.toUInt64 i.toUInt64
+      let mut empty := 0
+      for c in ← submitReap ring reads.size do
+        if c.res == enobufs then empty := empty + 1 else
+          discard c.check
+          let (off, n) := reads[c.userData.toNat]!
+          let want := modelRead data off (if n == 0 then bsize else min n bsize)
+          expect (c.buffers.map (·.data) == #[want.data]) s!"read {c.userData}: {repr c}"
+      expect (empty == 1) s!"{empty} reads found the pool empty, expected 1"
+      ring.freeBufRing 3
+      expectThrows (ring.freeBufRing 3) "freed group 3 twice")
+
+/-- Opens a FIFO on a fresh `sqpoll` ring with a tiny SQ, leaves `k` reads
+pending on it, and drops the ring right after submitting. -/
+@[noinline] def dropSqpollPending (fifo : String) (entries k : Nat) : IO Unit := do
+  let ring ← Ring.init entries.toUInt32 SetupFlags.sqpoll
+  discard <| ring.prepOpenat atFdcwd fifo (OpenFlags.rdwr ||| OpenFlags.cloexec) 0 0
+  let fd := (← (← ring.run1).check).toInt32
+  for i in [0:k] do discard <| ring.prepRead fd (ByteArray.emptyWithCapacity 8) 8 currentPos i.toUInt64
+  discard ring.submit
+
+/-- Regression: an `sqpoll` ring dropped while its poll thread has not yet
+consumed the last SQEs must still queue its cancel (waiting for SQ room)
+instead of waiting forever for reads that never complete. -/
+def sqpollDropPending : Property where
+  name := "sqpoll-drop-pending"
+  gen env _ := do
+    let entries ← Gen.nat 1 2
+    let k ← Gen.nat 1 3
+    return (s!"{entries}-entry SQ, {k} pending reads", do
+      let fifo := env.dir / "fifo-sqpoll"
+      unless ← fifo.pathExists do
+        discard <| IO.Process.run { cmd := "mkfifo", args := #[fifo.toString] }
+      dropSqpollPending fifo.toString entries k)
+
 def allProperties : List Property :=
   [roundtrip, model, accounting, sharedBufferUnchanged, badFd, dropPending,
    vectored, readvMismatch, linkOrder, linkFailure, chainOverflow, badSqeFlags,
    fileMeta, statxMissing, timeoutFires, timeoutCount, linkTimeout, cancelPending,
    cancelUnknown, timeoutRemoveUpdate, waitTimeout, sockaddrCodec, socketStream, acceptPeer,
    multishotAccept, connectErrors, setupConfigs, setupInvalid, attachWq, singleIssuerThread,
-   dropDisabledRing]
+   dropDisabledRing, fixedFiles, directAccept, fixedBuffers, fixedBufferBusy, bufRingRecv,
+   bufRingSelect, sqpollDropPending]
 
 /-! ## Driver -/
 
@@ -1087,6 +1333,6 @@ def main (args : List String) : IO UInt32 := do
   IO.println s!"seed {baseSeed}, {iters} cases per property"
   let mut ok := true
   for p in props do
-    ok := (← runProperty env p iters baseSeed fixedSize) && ok
+    ok := (← runProperty env p iters baseSeed fixedSize (verbose := (← IO.getEnv "VERBOSE").isSome)) && ok
   IO.FS.removeDirAll dir
   return if ok then 0 else 1
