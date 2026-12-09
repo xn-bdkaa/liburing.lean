@@ -6,12 +6,14 @@ with the C API: `UInt64` user data, `Int32` results (`-errno` on failure).
 A typed layer is meant to be built on top of this module.
 
 Every `prep*` call queues one submission queue entry (SQE). If the submission
-queue is full, pending entries are submitted first. Nothing reaches the kernel
-until `submit`/`submitAndWait` (or such an automatic flush).
+queue is full, pending entries are submitted first, except in the middle of a
+linked chain, where `prep*` fails with `EBUSY` instead of splitting the chain.
+Nothing reaches the kernel until `submit`/`submitAndWait` (or such an
+automatic flush).
 
 Buffers and paths passed to `prep*` are kept alive by the ring until the
-matching completion is reaped with `waitCqe`/`peekCqe`; read and write
-buffers are handed back in `Cqe.buffer`.
+matching completion is reaped with `waitCqe`/`peekCqe`; buffers are handed
+back in `Cqe.buffers`.
 
 A `Ring` is not thread-safe: do not use one ring from several threads at once.
 -/
@@ -22,33 +24,30 @@ namespace IoUring.Raw
 @[extern "lean_io_uring_major_version"] opaque majorVersion : Unit → UInt32
 @[extern "lean_io_uring_minor_version"] opaque minorVersion : Unit → UInt32
 
-/-- A completion queue entry, copied out of the ring (already marked as seen). -/
-structure Cqe where
-  /-- For `prepRead`/`prepWrite`: the buffer, returned to the caller.
-  After a successful read its size is the number of bytes read. -/
-  buffer : Option ByteArray := none
-  userData : UInt64
-  /-- Result of the operation; negative values are `-errno`. -/
-  res : Int32
-  flags : UInt32
-  deriving Inhabited
-
-instance : Repr Cqe where
-  reprPrec c _ :=
-    s!"\{ userData := {c.userData}, res := {c.res}, flags := {c.flags}, " ++
-    s!"buffer := {c.buffer.map (·.size)} bytes }"
-
-@[extern "lean_io_uring_check_res"]
-private opaque checkRes (res : Int32) : IO UInt32
-
-/-- The non-negative result, or an `IO.Error` decoded from `-res`. -/
-def Cqe.check (c : Cqe) : IO UInt32 := checkRes c.res
+/-! ## Constants -/
 
 /-- `AT_FDCWD`: resolve relative paths against the current directory. -/
 def atFdcwd : Int32 := -100
 
 /-- Use (and advance) the file's current position instead of an explicit offset. -/
 def currentPos : UInt64 := UInt64.ofNat (2^64 - 1)
+
+/-!
+Per-SQE flags (`IOSQE_*`), the last argument of every `prep*`.
+Only these are accepted for now; others fail with `EINVAL` until the features
+they depend on are bound (`FIXED_FILE`, `BUFFER_SELECT`, `CQE_SKIP_SUCCESS`).
+-/
+namespace SqeFlags
+/-- Start only after all previously submitted SQEs have completed. -/
+def ioDrain    : UInt8 := 0x02
+/-- Link the next SQE: it starts after this one completes, and is cancelled
+(`-ECANCELED`) if this one fails. -/
+def ioLink     : UInt8 := 0x04
+/-- Like `ioLink`, but the chain continues even if this one fails. -/
+def ioHardlink : UInt8 := 0x08
+/-- Always issue from an io-wq worker instead of trying inline first. -/
+def async      : UInt8 := 0x10
+end SqeFlags
 
 /-! Common `open(2)` flags (values shared by Linux x86-64 and aarch64). -/
 namespace OpenFlags
@@ -62,6 +61,118 @@ def append   : UInt32 := 0o2000
 def nonblock : UInt32 := 0o4000
 def cloexec  : UInt32 := 0o2000000
 end OpenFlags
+
+/-! `AT_*` flags for `prepStatx`. -/
+namespace AtFlags
+def symlinkNofollow : UInt32 := 0x100
+def emptyPath       : UInt32 := 0x1000
+end AtFlags
+
+/-! `STATX_*` mask bits for `prepStatx`. -/
+namespace StatxMask
+def basicStats : UInt32 := 0x7ff
+def btime      : UInt32 := 0x800
+end StatxMask
+
+/-! `IORING_FSYNC_*` flags for `prepFsync`. -/
+namespace FsyncFlags
+def datasync : UInt32 := 1
+end FsyncFlags
+
+/-! `FALLOC_FL_*` modes for `prepFallocate`. -/
+namespace FallocateMode
+def keepSize  : UInt32 := 0x01
+def punchHole : UInt32 := 0x02
+def zeroRange : UInt32 := 0x10
+end FallocateMode
+
+/-! ## Completions -/
+
+/-- A completion queue entry, copied out of the ring (already marked as seen). -/
+structure Cqe where
+  /-- Buffers returned to the caller:
+  * `prepRead`/`prepWrite`/`prepStatx`: one buffer;
+  * `prepReadv`/`prepWritev`: the buffer array;
+  * other ops: empty.
+
+  After a successful read, buffer sizes reflect the bytes read. -/
+  buffers : Array ByteArray := #[]
+  userData : UInt64
+  /-- Result of the operation; negative values are `-errno`. -/
+  res : Int32
+  flags : UInt32
+  deriving Inhabited
+
+/-- The first returned buffer, for single-buffer ops. -/
+def Cqe.buffer? (c : Cqe) : Option ByteArray := c.buffers[0]?
+
+instance : Repr Cqe where
+  reprPrec c _ :=
+    s!"\{ userData := {c.userData}, res := {c.res}, flags := {c.flags}, " ++
+    s!"buffers := {c.buffers.map (·.size)} bytes }"
+
+@[extern "lean_io_uring_check_res"]
+private opaque checkRes (res : Int32) : IO UInt32
+
+/-- The non-negative result, or an `IO.Error` decoded from `-res`. -/
+def Cqe.check (c : Cqe) : IO UInt32 := checkRes c.res
+
+/-! ## statx -/
+
+structure StatxTimestamp where
+  sec : Int64
+  nsec : UInt32
+  deriving Repr, BEq, Inhabited
+
+/-- Decoded `struct statx`. Fields not requested in the mask may be zero. -/
+structure Statx where
+  mask : UInt32
+  blksize : UInt32
+  attributes : UInt64
+  nlink : UInt32
+  uid : UInt32
+  gid : UInt32
+  mode : UInt16
+  ino : UInt64
+  size : UInt64
+  blocks : UInt64
+  attributesMask : UInt64
+  atime : StatxTimestamp
+  btime : StatxTimestamp
+  ctime : StatxTimestamp
+  mtime : StatxTimestamp
+  rdevMajor : UInt32
+  rdevMinor : UInt32
+  devMajor : UInt32
+  devMinor : UInt32
+  deriving Repr, Inhabited
+
+namespace Statx
+
+-- Little-endian decoding; the C shim statically asserts the layout.
+private def u8 (b : ByteArray) (o : Nat) : UInt64 := (b.get! o).toUInt64
+private def u64 (b : ByteArray) (o : Nat) : UInt64 :=
+  (List.range 8).foldl (fun acc i => acc ||| (u8 b (o + i) <<< (8 * i).toUInt64)) 0
+private def u32 (b : ByteArray) (o : Nat) : UInt32 :=
+  ((List.range 4).foldl (fun acc i => acc ||| (u8 b (o + i) <<< (8 * i).toUInt64)) 0).toUInt32
+private def u16 (b : ByteArray) (o : Nat) : UInt16 :=
+  (u8 b o ||| (u8 b (o + 1) <<< 8)).toUInt16
+private def ts (b : ByteArray) (o : Nat) : StatxTimestamp :=
+  { sec := (u64 b o).toInt64, nsec := u32 b (o + 8) }
+
+/-- Decode the buffer returned by a successful `prepStatx`. -/
+def ofBytes? (b : ByteArray) : Option Statx :=
+  if b.size < 256 then none else some {
+    mask := u32 b 0, blksize := u32 b 4, attributes := u64 b 8,
+    nlink := u32 b 16, uid := u32 b 20, gid := u32 b 24, mode := u16 b 28,
+    ino := u64 b 32, size := u64 b 40, blocks := u64 b 48, attributesMask := u64 b 56,
+    atime := ts b 64, btime := ts b 80, ctime := ts b 96, mtime := ts b 112,
+    rdevMajor := u32 b 128, rdevMinor := u32 b 132,
+    devMajor := u32 b 136, devMinor := u32 b 140 }
+
+end Statx
+
+/-! ## Ring -/
 
 private opaque RingPointed : NonemptyType
 
@@ -81,36 +192,69 @@ opaque init (entries : UInt32) (flags : UInt32 := 0) : IO Ring
 
 /-- Queue a no-op. -/
 @[extern "lean_io_uring_prep_nop"]
-opaque prepNop (ring : @& Ring) (userData : UInt64) : IO Unit
+opaque prepNop (ring : @& Ring) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
 
 /--
 Queue a read of up to `nbytes` from `fd` at `offset` (or `currentPos`).
 
 `buf` is reused if this is its only reference and its capacity is at least
 `nbytes`; otherwise a fresh buffer is allocated. The filled buffer comes back
-in `Cqe.buffer`.
+in `Cqe.buffers`.
 -/
 @[extern "lean_io_uring_prep_read"]
 opaque prepRead (ring : @& Ring) (fd : Int32) (buf : ByteArray) (nbytes : UInt32)
-  (offset : UInt64) (userData : UInt64) : IO Unit
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
 
 /--
 Queue a write of all of `buf` to `fd` at `offset` (or `currentPos`).
 `Cqe.res` is the number of bytes written, which may be fewer than `buf.size`.
-The buffer comes back in `Cqe.buffer`.
 -/
 @[extern "lean_io_uring_prep_write"]
 opaque prepWrite (ring : @& Ring) (fd : Int32) (buf : ByteArray)
-  (offset : UInt64) (userData : UInt64) : IO Unit
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+
+/--
+Queue `preadv`: buffer `i` receives up to `lens[i]` bytes, filled in order.
+`bufs` and `lens` must have the same size (else `EINVAL`). Each buffer is
+reused under the same rule as `prepRead`. The buffers come back in
+`Cqe.buffers`, sized by how many bytes each received.
+-/
+@[extern "lean_io_uring_prep_readv"]
+opaque prepReadv (ring : @& Ring) (fd : Int32) (bufs : Array ByteArray) (lens : @& Array UInt32)
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+
+/-- Queue `pwritev` of all of `bufs`, in order. -/
+@[extern "lean_io_uring_prep_writev"]
+opaque prepWritev (ring : @& Ring) (fd : Int32) (bufs : Array ByteArray)
+  (offset : UInt64) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+
+/-- Queue `fsync(fd)`, or `fdatasync` with `FsyncFlags.datasync`. -/
+@[extern "lean_io_uring_prep_fsync"]
+opaque prepFsync (ring : @& Ring) (fd : Int32) (fsyncFlags : UInt32 := 0)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+
+/-- Queue `fallocate(fd, mode, offset, len)`. -/
+@[extern "lean_io_uring_prep_fallocate"]
+opaque prepFallocate (ring : @& Ring) (fd : Int32) (mode : UInt32) (offset len : UInt64)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
+
+/--
+Queue `statx(dirfd, path, flags, mask)`. On success the completion's buffer
+holds a `struct statx`; decode it with `Statx.ofBytes?`.
+-/
+@[extern "lean_io_uring_prep_statx"]
+opaque prepStatx (ring : @& Ring) (dirfd : Int32) (path : String) (flags mask : UInt32)
+  (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
 
 /-- Queue `openat(dirfd, path, flags, mode)`. `Cqe.res` is the new fd. -/
 @[extern "lean_io_uring_prep_openat"]
 opaque prepOpenat (ring : @& Ring) (dirfd : Int32) (path : String) (flags : UInt32)
-  (mode : UInt32) (userData : UInt64) : IO Unit
+  (mode : UInt32) (userData : UInt64) (sqeFlags : UInt8 := 0) : IO Unit
 
 /-- Queue `close(fd)`. -/
 @[extern "lean_io_uring_prep_close"]
-opaque prepClose (ring : @& Ring) (fd : Int32) (userData : UInt64) : IO Unit
+opaque prepClose (ring : @& Ring) (fd : Int32) (userData : UInt64) (sqeFlags : UInt8 := 0) :
+  IO Unit
 
 /-- `io_uring_submit`: returns the number of SQEs submitted. -/
 @[extern "lean_io_uring_submit"]

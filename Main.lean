@@ -48,7 +48,7 @@ def main : IO Unit := do
   ring.prepWrite fd msg 0 2
   let c ← ring.run1
   expect ((← c.check) == msg.size.toUInt32) "write length"
-  expect (c.buffer.map (·.size) == some msg.size) "write buffer returned"
+  expect (c.buffer?.map (·.size) == some msg.size) "write buffer returned"
   IO.println s!"write: {c.res} bytes"
 
   -- two reads in flight at once, at different offsets
@@ -59,7 +59,7 @@ def main : IO Unit := do
   for _ in [0:2] do
     let c ← ring.waitCqe
     discard c.check
-    let some b := c.buffer | throw <| IO.userError "read: no buffer"
+    let some b := c.buffer? | throw <| IO.userError "read: no buffer"
     parts := parts.push (c.userData, String.fromUTF8! b)
   parts := parts.qsort (·.1 < ·.1)
   IO.println s!"reads: {parts}"
