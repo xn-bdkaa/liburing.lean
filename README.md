@@ -1,1 +1,3 @@
-# io_uring-lean4
+# liburing.lean
+
+bindings for liburing in lean
