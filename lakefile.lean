@@ -64,3 +64,7 @@ lean_exe «io_uring-lean4» where
 /-- Property tests: `lake test` (see `Tests.lean`). -/
 lean_exe tests where
   root := `Tests
+
+/-- Usage examples: `lake exe examples` (see `Examples.lean`). -/
+lean_exe examples where
+  root := `Examples

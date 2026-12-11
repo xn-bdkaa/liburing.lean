@@ -1203,6 +1203,12 @@ opaque opSupported (ring : @& Ring) (opcode : UInt8) : IO Bool
 @[extern "lean_io_uring_submit"]
 opaque submit (ring : @& Ring) : IO UInt32
 
+/-- `io_uring_queue_exit`: drain outstanding ops, unmap the rings, and close
+the ring fd. Afterwards the ring must not be used again; the finalizer then
+skips teardown. Fails with `EBUSY` if outstanding ops could not be drained. -/
+@[extern "lean_io_uring_queue_exit"]
+opaque close (ring : @& Ring) : IO Unit
+
 /-- `io_uring_submit_and_wait`: submit, then wait for at least `waitNr` completions. -/
 @[extern "lean_io_uring_submit_and_wait"]
 opaque submitAndWait (ring : @& Ring) (waitNr : UInt32) : IO UInt32

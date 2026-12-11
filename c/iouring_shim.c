@@ -164,6 +164,7 @@ typedef struct ring_s {
   optable_t ops;       // ops prepared but not yet completed
   uint64_t next_id;    // next OpId; starts at 1
   uint8_t chain_open;  // last prepared SQE has IOSQE_IO_LINK / IOSQE_IO_HARDLINK
+  uint8_t exited;      // io_uring_queue_exit already ran (explicit close)
 } ring_t;
 
 static inline size_t optable_slot(const optable_t *t, uint64_t k) {
@@ -256,14 +257,22 @@ static void op_release(op_t *op) {
   free(op);
 }
 
-// Only called once no op can still touch ring-owned memory.
-static void ring_free(ring_t *r) {
+// Unmap the kernel rings and close the ring fd. Only safe once no op can
+// still touch ring-owned memory. Idempotent.
+static void ring_teardown(ring_t *r) {
+  if (r->exited) return;
+  r->exited = 1;
   for (size_t i = 0; i < r->nbrs; i++)
     io_uring_free_buf_ring(&r->ring, r->brs[i].br, r->brs[i].count, r->brs[i].bgid);
   io_uring_queue_exit(&r->ring);  // also unregisters files and buffers
   for (size_t i = 0; i < r->nbrs; i++) munmap(r->brs[i].mem, r->brs[i].maplen);
-  free(r->brs);
   if (r->fbuf_mem) munmap(r->fbuf_mem, r->fbuf_maplen);
+}
+
+// Only called once no op can still touch ring-owned memory.
+static void ring_free(ring_t *r) {
+  ring_teardown(r);
+  free(r->brs);
   free(r->ops.keys);
   free(r->ops.vals);
   free(r);
@@ -312,43 +321,48 @@ static struct io_uring_sqe *get_sqe_flush(ring_t *r, int *err) {
 
 // Before freeing the ring, every in-flight op must complete: the kernel may
 // still be writing into a buffer we hold. Cancel them all and drain the CQ.
+// Cancel and reap all outstanding ops. Returns 1 iff afterwards no op can
+// still touch ring-owned memory; on 0 the ring mapping must be leaked rather
+// than risk the kernel writing into freed memory.
 // If that is impossible (the submit fails, e.g. a SINGLE_ISSUER ring dropped
 // on another thread, or a ring never enabled), ops the kernel never saw are
-// freed, and if any submitted ones remain, the ring and their records are
-// leaked rather than risk the kernel writing into freed memory.
+// freed, and if any submitted ones remain, 0 is returned.
+static int ring_drain(ring_t *r) {
+  if (r->ops.len == 0) return 1;
+  int e = 0;
+  struct io_uring_sqe *sqe = get_sqe_flush(r, &e);
+  if (sqe) {
+    io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ANY);
+    io_uring_sqe_set_data64(sqe, 0);  // internal: no op record
+  }
+  if (!sqe || io_uring_submit(&r->ring) < 0) {
+    // Without a queued cancel, pending ops may never complete: don't wait.
+    if (!(r->ring.flags & IORING_SETUP_SQPOLL)) release_unconsumed(r);
+    return r->ops.len == 0;
+  }
+  while (r->ops.len > 0) {
+    struct io_uring_cqe *cqe;
+    int e = io_uring_wait_cqe(&r->ring, &cqe);
+    if (e == -EINTR) continue;
+    if (e < 0) {
+      // Cannot prove the kernel is done with our buffers: signal failure so
+      // the caller leaks the ring (and its mapping) rather than risk the
+      // kernel writing into freed memory.
+      return 0;
+    }
+    op_t *op = optable_get(&r->ops, cqe->user_data);
+    if (op && !(cqe->flags & IORING_CQE_F_MORE)) {
+      optable_del(&r->ops, op->id);
+      op_release(op);
+    }
+    io_uring_cqe_seen(&r->ring, cqe);
+  }
+  return 1;
+}
+
 static void ring_finalize(void *p) {
   ring_t *r = (ring_t *)p;
-  if (r->ops.len > 0) {
-    int e = 0;
-    struct io_uring_sqe *sqe = get_sqe_flush(r, &e);
-    if (sqe) {
-      io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ANY);
-      io_uring_sqe_set_data64(sqe, 0);  // internal: no op record
-    }
-    if (!sqe || io_uring_submit(&r->ring) < 0) {
-      // Without a queued cancel, pending ops may never complete: don't wait.
-      if (!(r->ring.flags & IORING_SETUP_SQPOLL)) release_unconsumed(r);
-      if (r->ops.len == 0) ring_free(r);
-      return;
-    }
-    while (r->ops.len > 0) {
-      struct io_uring_cqe *cqe;
-      int e = io_uring_wait_cqe(&r->ring, &cqe);
-      if (e == -EINTR) continue;
-      if (e < 0) {
-        // Cannot prove the kernel is done with our buffers: leak them (and the
-        // ring mapping) rather than risk the kernel writing into freed memory.
-        return;
-      }
-      op_t *op = optable_get(&r->ops, cqe->user_data);
-      if (op && !(cqe->flags & IORING_CQE_F_MORE)) {
-        optable_del(&r->ops, op->id);
-        op_release(op);
-      }
-      io_uring_cqe_seen(&r->ring, cqe);
-    }
-  }
-  ring_free(r);
+  if (ring_drain(r)) ring_free(r);
 }
 
 static void ring_foreach(void *p, b_lean_obj_arg f) { (void)p; (void)f; }
@@ -619,6 +633,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_queue_init_params(uint32_t entries, uint3
   r->ops = (optable_t){ NULL, NULL, 0, 0 };
   r->next_id = 1;
   r->chain_open = 0;
+  r->exited = 0;
   r->fbuf_mem = NULL;
   r->fbuf_count = r->fbuf_size = r->fbuf_maplen = r->fbuf_inflight = 0;
   r->brs = NULL;
@@ -1698,6 +1713,18 @@ LEAN_EXPORT lean_obj_res lean_io_uring_submit(b_lean_obj_arg rg, lean_obj_arg w)
   if (n < 0) return io_errno(-n);
   r->chain_open = 0;
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)n));
+}
+
+// Ring.close: drain outstanding ops, then io_uring_queue_exit (unmaps the
+// rings, closes the ring fd). The ring must not be used afterwards; the
+// finalizer skips the teardown via the exited flag. Fails with EBUSY if
+// outstanding ops could not be drained (the ring is then left untouched).
+LEAN_EXPORT lean_obj_res lean_io_uring_queue_exit(b_lean_obj_arg rg, lean_obj_arg w) {
+  ring_t *r = ring_of(rg);
+  if (r->exited) return io_unit();
+  if (!ring_drain(r)) return io_errno(EBUSY);
+  ring_teardown(r);
+  return io_unit();
 }
 
 // Ring.submitAndWait (ring : @& Ring) (waitNr : UInt32) : IO UInt32

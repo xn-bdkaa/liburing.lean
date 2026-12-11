@@ -1,4 +1,6 @@
+import Init.Tactics
 import IoUring.Raw
+import IoUring.Model
 
 /-!
 # IoUring.Typed
@@ -256,16 +258,21 @@ def isPow2 (n : Nat) : Bool := n > 0 && (n &&& (n - 1)) == 0
 
 /-- A typed io_uring with a buffer for completions that arrived but haven't
 been matched to their `Op` yet. The phantom `cap` records the SQ capacity
-(power-of-two, as required by the kernel). -/
+(power-of-two, as required by the kernel). The `state` ref tracks the
+abstract `Model.RingState` for verification — every operation updates it
+to match a valid `Model.Step`. -/
 structure Ring (cap : Nat) where
   raw : Raw.Ring
   /-- Completions reaped from the kernel but not yet claimed by `Op.wait`. -/
   pending : IO.Ref (Array Raw.Cqe)
+  /-- Abstract state for proof-carrying verification. -/
+  state : IO.Ref Model.RingState
 
 /-- Wrap a raw ring, recording its SQ capacity as a phantom parameter. -/
 def Ring.wrap (cap : Nat) (raw : Raw.Ring) : IO (Ring cap) := do
   let pending ← IO.mkRef (#[] : Array Raw.Cqe)
-  return { raw, pending }
+  let state ← IO.mkRef (Model.RingState.init cap)
+  return { raw, pending, state }
 
 /-- An in-flight operation that will produce a result of type `α`.
 The `OpResult α` instance (supplied at the `wait` call site) determines how
@@ -273,6 +280,8 @@ the raw `Cqe` is decoded. -/
 structure Op (cap : Nat) (α : Type) where
   ring : Ring cap
   opId : Raw.OpId
+  /-- GADT descriptor, if the op was created through the verified Bridge layer. -/
+  desc : Option (OpDesc α) := none
 
 /-- Wait for this operation to complete, returning a typed result.
 Completions for other ops are buffered in the ring and served to their
