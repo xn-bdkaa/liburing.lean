@@ -124,9 +124,13 @@ instance {n : Nat} : ToString (BytesRead n) := ⟨fun b => s!"{b.val}≤{n} byte
 /-- Wrap a raw byte count into a `BytesRead n`, given a proof that it's ≤ n. -/
 def BytesRead.ofNat {n k : Nat} (h : k ≤ n) : BytesRead n := ⟨k, h⟩
 
-/-- Create a pinned buffer of capacity `n` from a `ByteArray` with sufficient capacity. -/
+/-- Create a pinned buffer of capacity `n` from a `ByteArray` with sufficient size. -/
 def PinnedBuffer.ofByteArray (data : ByteArray) (n : Nat) : PinnedBuffer n .owned :=
   { data }
+
+/-- Validated variant of `ofByteArray`: requires `n ≤ data.size`, else `none`. -/
+def PinnedBuffer.ofByteArray? (data : ByteArray) (n : Nat) : Option (PinnedBuffer n .owned) :=
+  if n ≤ data.size then some { data } else none
 
 /-- Allocate a fresh owned pinned buffer of capacity `n`. -/
 def PinnedBuffer.alloc (n : Nat) : PinnedBuffer n .owned :=
@@ -140,6 +144,16 @@ def FixedFile (numFiles : Nat) := Fin numFiles
 
 /-- A reference to a registered buffer slot, bounded by `numBufs`. -/
 def FixedBuf (numBufs : Nat) := Fin numBufs
+
+/-- Token returned by `Ring.registerFiles`: proves a fixed-file table of `numFiles`
+slots exists, so `Fin numFiles` indices are tied to the actually-registered size. -/
+structure FileTable (numFiles : Nat) where
+  private mk ::
+
+/-- Token returned by `Ring.registerBuffers`: proves a fixed-buffer table of
+`numBufs` buffers of `bufSize` bytes each. -/
+structure BufferTable (numBufs bufSize : Nat) where
+  private mk ::
 
 /-! ## Result extraction typeclass -/
 
@@ -178,9 +192,11 @@ instance : OpResult (Array ByteArray) where
     | .ok _ => .ok cqe.buffers
 
 /-- openat / socket / accept produce `Fd .open`; close produces `Fd .closed`.
-The state is a phantom parameter supplied by the caller. -/
+The state is a phantom parameter supplied by the caller. A closed fd gets
+`raw = -1`, never 0 (stdin) — so an unwrapped `.raw` can't be passed by accident. -/
 instance {s : FdState} : OpResult (Fd s) where
-  extract cqe := (cqeResult cqe).map fun n => { raw := n.toInt32 : Fd s }
+  extract cqe := (cqeResult cqe).map fun n =>
+    { raw := (if s == .closed then -1 else n.toInt32) : Fd s }
 
 /-- statx: decode the buffer. -/
 instance : OpResult Raw.Statx where
@@ -192,8 +208,7 @@ instance : OpResult Raw.Statx where
       | some s => .ok s
       | none => .error (.unknown (-1))
 
-/-- Pinned read result: bytes read (raw count) paired with the returned buffer.
-The `BytesRead n` proof can be constructed at the call site where `n` is known. -/
+/-- Pinned read result: bytes read (raw count) paired with the returned buffer. -/
 instance : OpResult (Nat × ByteArray) where
   extract cqe :=
     match cqeResult cqe with
@@ -203,6 +218,27 @@ instance : OpResult (Nat × ByteArray) where
       | some b => .ok (res.toNat, b)
       | none => .error (.unknown (-1))
 
+/-- A pinned read's result: bytes read (provably ≤ `n`) plus the buffer back in
+`.owned`. The `BytesRead n` proof is discharged at runtime from the CQE's `res`,
+so callers never construct `BytesRead` proofs by hand. -/
+structure PinnedReadResult (n : Nat) where
+  bytesRead : BytesRead n
+  buf : PinnedBuffer n .owned
+
+/-- Extract a `PinnedReadResult n`: checks `res ≤ n` at runtime and builds the proof. -/
+instance {n : Nat} : OpResult (PinnedReadResult n) where
+  extract cqe :=
+    match cqeResult cqe with
+    | .error e => .error e
+    | .ok res =>
+      match cqe.buffer? with
+      | some b =>
+        if h : res.toNat ≤ n then
+          .ok { bytesRead := ⟨res.toNat, h⟩, buf := { data := b } }
+        else
+          .error (.unknown (-1))  -- kernel returned more than the buffer capacity
+      | none => .error (.unknown (-1))
+
 /-! ## GADT describing operations -/
 
 /-- A GADT describing each operation kind and its exact result type.
@@ -210,7 +246,7 @@ Carried by `Op` to enable type-safe dispatch, cancellation by kind,
 and typed SQE chaining. -/
 inductive OpDesc : Type → Type where
   | read (fd : Fd .open) (buf : PinnedBuffer n .owned) (offset : UInt64)
-      : OpDesc (BytesRead n × PinnedBuffer n .owned)
+      : OpDesc (PinnedReadResult n)
   | write (fd : Fd .open) (data : ByteArray) (offset : UInt64)
       : OpDesc Nat
   | readv (fd : Fd .open) (lens : Array UInt32) (offset : UInt64)
@@ -315,8 +351,10 @@ namespace Ring
 variable {cap : Nat}
 
 /-- Create a typed ring with `entries` SQ entries. `entries` must be a power of two
-(the kernel rounds up, but we track the requested value as `cap`). -/
-def init (entries : UInt32) (flags : UInt32 := 0) : IO (Ring entries.toNat) := do
+(the kernel rounds non-powers-of-two up, which would make the phantom `cap` smaller
+than the kernel's actual SQ size); `hpow2` is discharged by `decide` for constants. -/
+def init (entries : UInt32) (flags : UInt32 := 0)
+    (hpow2 : isPow2 entries.toNat = true := by decide) : IO (Ring entries.toNat) := do
   Ring.wrap entries.toNat (← Raw.Ring.init entries flags)
 
 /-- The SQ capacity recorded at init (phantom type parameter). -/
@@ -333,11 +371,35 @@ def submit (r : Ring cap) : IO Nat := do
 /-- Submit and wait for one op. Convenience wrapper around `Op.wait`. -/
 def run {α : Type} [OpResult α] (_r : Ring cap) (op : Op cap α) : IO (Except Errno α) := op.wait
 
+/-! ### Registered tables -/
+
+/-- Register `fds` as the fixed-file table; returns a `FileTable fds.size` token. -/
+def registerFiles (r : Ring cap) (fds : Array Int32) : IO (FileTable fds.size) := do
+  let _ ← r.raw.registerFiles fds
+  return {}
+
+/-- Register a sparse fixed-file table of `n` slots; returns the token. -/
+def registerFilesSparse (r : Ring cap) (n : UInt32) : IO (FileTable n.toNat) := do
+  let _ ← r.raw.registerFilesSparse n
+  return {}
+
+/-- Unregister the fixed-file table. -/
+def unregisterFiles (r : Ring cap) : IO Unit := r.raw.unregisterFiles
+
+/-- Register `count` fixed buffers of `size` bytes; returns the token. -/
+def registerBuffers (r : Ring cap) (count size : UInt32) : IO (BufferTable count.toNat size.toNat) := do
+  let _ ← r.raw.registerBuffers count size
+  return {}
+
+/-- Unregister the fixed-buffer table. -/
+def unregisterBuffers (r : Ring cap) : IO Unit := r.raw.unregisterBuffers
+
 /-! ### File I/O — all require `Fd .open` -/
 
 /-- Queue a read of up to `len` bytes from `fd` at `offset`. -/
 def prepRead (r : Ring cap) (fd : Fd .open) (len : Nat) (offset : UInt64) (userData : UInt64 := 0)
     (sqeFlags : UInt8 := 0) : IO (Op cap ByteArray) := do
+  if len > 0xFFFFFFFF then throw <| IO.userError "prepRead: len exceeds UInt32.max"
   let opId ← r.raw.prepRead fd.raw .empty len.toUInt32 offset userData sqeFlags
   return { ring := r, opId }
 
@@ -440,6 +502,7 @@ def prepSend (r : Ring cap) (fd : Fd .open) (data : ByteArray) (flags : UInt32 :
 /-- Queue `recv(fd, len, flags)`. Result: the received bytes. -/
 def prepRecv (r : Ring cap) (fd : Fd .open) (len : Nat) (flags : UInt32 := 0)
     (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap ByteArray) := do
+  if len > 0xFFFFFFFF then throw <| IO.userError "prepRecv: len exceeds UInt32.max"
   let opId ← r.raw.prepRecv fd.raw .empty len.toUInt32 flags userData sqeFlags
   return { ring := r, opId }
 
@@ -462,20 +525,21 @@ def prepTimeout (r : Ring cap) (ns : UInt64) (count : UInt32 := 0) (flags : UInt
   let opId ← r.raw.prepTimeout ns count flags userData sqeFlags
   return { ring := r, opId }
 
-/-- Queue cancellation of `target`. Result: `()` on success, error if not found. -/
+/-- Queue cancellation of `target`. Result: the CQE `res` — with `CancelFlags.all`,
+the number of ops cancelled; 0 on success for a single target; error if not found. -/
 def prepCancel {α : Type} (r : Ring cap) (target : Op cap α) (flags : UInt32 := 0)
-    (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap Unit) := do
+    (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap Nat) := do
   let opId ← r.raw.prepCancel target.opId flags userData sqeFlags
   return { ring := r, opId }
 
 /-! ### Pinned-buffer reads -/
 
 /-- Queue a read of up to `buf`'s capacity from `fd` at `offset` into a pinned buffer.
-Result: `(bytesRead, buffer)` — the buffer is returned after the kernel is done.
-The `BytesRead n` bound can be constructed at the call site: since `n` is the
-buffer's capacity and the kernel never reads more than requested, `bytesRead ≤ n`. -/
+Result: `PinnedReadResult n` — bytes read with a proof `bytesRead ≤ n`, plus the
+buffer back in `.owned`. -/
 def prepReadPinned (r : Ring cap) (fd : Fd .open) (buf : PinnedBuffer n .owned) (offset : UInt64)
-    (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap (Nat × ByteArray)) := do
+    (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap (PinnedReadResult n)) := do
+  if n > 0xFFFFFFFF then throw <| IO.userError "prepReadPinned: n exceeds UInt32.max"
   let opId ← r.raw.prepRead fd.raw buf.data n.toUInt32 offset userData sqeFlags
   return { ring := r, opId }
 
@@ -483,14 +547,14 @@ def prepReadPinned (r : Ring cap) (fd : Fd .open) (buf : PinnedBuffer n .owned) 
 
 /-- Queue a read from registered file slot `fileIdx : Fin numFiles`.
 The `Fin` bound eliminates `EBADF` from out-of-range slot indices. -/
-def prepReadFixedFile (r : Ring cap) (fileIdx : FixedFile numFiles) (len : Nat) (offset : UInt64)
+def prepReadFixedFile (r : Ring cap) (_table : FileTable numFiles) (fileIdx : FixedFile numFiles) (len : Nat) (offset : UInt64)
     (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap ByteArray) := do
   let opId ← r.raw.prepRead fileIdx.val.toInt32 .empty len.toUInt32 offset userData
     (sqeFlags ||| Raw.SqeFlags.fixedFile)
   return { ring := r, opId }
 
 /-- Queue a write to registered file slot `fileIdx : Fin numFiles`. -/
-def prepWriteFixedFile (r : Ring cap) (fileIdx : FixedFile numFiles) (data : ByteArray) (offset : UInt64)
+def prepWriteFixedFile (r : Ring cap) (_table : FileTable numFiles) (fileIdx : FixedFile numFiles) (data : ByteArray) (offset : UInt64)
     (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap Nat) := do
   let opId ← r.raw.prepWrite fileIdx.val.toInt32 data offset userData
     (sqeFlags ||| Raw.SqeFlags.fixedFile)
@@ -498,14 +562,14 @@ def prepWriteFixedFile (r : Ring cap) (fileIdx : FixedFile numFiles) (data : Byt
 
 /-- Queue `openat` into registered-file slot `fileIndex` (a `Fin numFiles`),
 so the result fd goes directly into the registered table. -/
-def prepOpenatDirect (r : Ring cap) (numFiles : Nat) (dirFd : Fd .open) (path : String)
+def prepOpenatDirect (r : Ring cap) (_table : FileTable numFiles) (dirFd : Fd .open) (path : String)
     (flags mode : UInt32) (fileIndex : Fin numFiles)
     (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap Unit) := do
   let opId ← r.raw.prepOpenatDirect dirFd.raw path flags mode fileIndex.val.toUInt32 userData sqeFlags
   return { ring := r, opId }
 
 /-- Queue closing of registered-file slot `fileIdx`. -/
-def prepCloseDirect (r : Ring cap) (numFiles : Nat) (fileIdx : Fin numFiles)
+def prepCloseDirect (r : Ring cap) (_table : FileTable numFiles) (fileIdx : Fin numFiles)
     (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap Unit) := do
   let opId ← r.raw.prepCloseDirect fileIdx.val.toUInt32 userData sqeFlags
   return { ring := r, opId }
@@ -514,14 +578,14 @@ def prepCloseDirect (r : Ring cap) (numFiles : Nat) (fileIdx : Fin numFiles)
 
 /-- Queue a read into fixed buffer `bufIdx : Fin numBufs` at `bufOffset`.
 The `Fin` bound eliminates `EFAULT` from out-of-range buffer indices. -/
-def prepReadFixedBuf (r : Ring cap) (numBufs : Nat) (fd : Fd .open) (bufIdx : Fin numBufs)
+def prepReadFixedBuf (r : Ring cap) (_table : BufferTable numBufs bufSize) (fd : Fd .open) (bufIdx : Fin numBufs)
     (bufOffset len : UInt32) (offset : UInt64)
     (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap Unit) := do
   let opId ← r.raw.prepReadFixed fd.raw bufIdx.val.toUInt32 bufOffset len offset userData sqeFlags
   return { ring := r, opId }
 
 /-- Queue a write from fixed buffer `bufIdx : Fin numBufs` at `bufOffset`. -/
-def prepWriteFixedBuf (r : Ring cap) (numBufs : Nat) (fd : Fd .open) (bufIdx : Fin numBufs)
+def prepWriteFixedBuf (r : Ring cap) (_table : BufferTable numBufs bufSize) (fd : Fd .open) (bufIdx : Fin numBufs)
     (bufOffset len : UInt32) (offset : UInt64)
     (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap Unit) := do
   let opId ← r.raw.prepWriteFixed fd.raw bufIdx.val.toUInt32 bufOffset len offset userData sqeFlags

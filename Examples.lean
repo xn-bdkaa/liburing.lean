@@ -97,8 +97,8 @@ def example4_pinned : IO Unit := do
   let buf : PinnedBuffer 64 .owned := PinnedBuffer.alloc 64
   let readOp ← ring.prepReadPinned fd buf 0
   match ← readOp.wait with
-  | Except.ok (n, returned) =>
-    IO.println s!"read {n} bytes: {String.fromUTF8! returned}"
+  | Except.ok r =>
+    IO.println s!"read {r.bytesRead.val} bytes: {String.fromUTF8! r.buf.data}"
   | Except.error e => throw <| IO.userError s!"read: {e}"
 
   let closeOp ← ring.prepClose fd
@@ -120,16 +120,16 @@ def example5_fixedFiles : IO Unit := do
   let _ ← writeOp.wait
 
   -- Register the fd as slot 0 in the fixed-file table
-  let _ ← ring.raw.registerFiles #[fd.raw]
+  let ft ← ring.registerFiles #[fd.raw]
   -- FixedFile 1 = Fin 1 — only slot 0 is valid, out-of-range is a compile error
   let slot : FixedFile 1 := ⟨0, by decide⟩
-  let readOp ← ring.prepReadFixedFile slot msg.size 0
+  let readOp ← ring.prepReadFixedFile ft slot msg.size 0
   let buf ← (← readOp.wait).getOrThrow
   IO.println s!"fixed-file read: {String.fromUTF8! buf}"
 
   let closeOp ← ring.prepClose fd
   let _ ← closeOp.wait
-  let _ ← ring.raw.unregisterFiles
+  let _ ← ring.unregisterFiles
   IO.FS.removeFile path
   IO.println "example5: ok"
 

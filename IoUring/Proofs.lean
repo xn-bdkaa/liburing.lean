@@ -17,11 +17,11 @@ def CapacityInvariant (s : RingState) : Prop :=
 theorem capacity_preserved {s a s'} (hstep : Step s a s') (hinv : CapacityInvariant s) :
     CapacityInvariant s' := by
   induction hstep with
-  | prep _ _ _ hcap _ _ _ _ => simp [CapacityInvariant]; omega
-  | prepLinked _ _ _ hcap _ _ _ _ _ => simp [CapacityInvariant]; omega
+  | prep _ _ _ hcap _ _ _ => simp [CapacityInvariant]; omega
+  | prepLinked _ _ _ hcap _ _ _ _ => simp [CapacityInvariant]; omega
   | submit _ hcap => simp [CapacityInvariant] at hinv ⊢; omega
   | reap _ _ _ hle _ => simp [CapacityInvariant] at hinv ⊢; omega
-  | waitCQE _ _ _ _ => simp [CapacityInvariant] at hinv ⊢; omega
+  | waitCQE _ _ _ _ => simp only [CapacityInvariant] at hinv ⊢; split <;> omega
   | prepMultishot _ _ hcap _ => simp [CapacityInvariant] at hinv ⊢; omega
   | closeRing h => simp [CapacityInvariant] at hinv ⊢; exact hinv
 
@@ -30,17 +30,37 @@ theorem capacity_invariant (s : RingState) (hr : Reachable s) : CapacityInvarian
   | init cap => simp [CapacityInvariant, RingState.init]
   | step _ hstep ih => exact capacity_preserved hstep ih
 
+/-- CQ ring bound: outstanding completions (in-flight SQEs plus already-posted
+multishot CQEs) never exceed the default CQ size `2 * cap`. -/
 def CQInvariant (s : RingState) : Prop :=
-  s.inFlight ≤ 2 * s.cap
+  s.inFlight + s.pendingCQEs ≤ 2 * s.cap
+
+/-- Posted multishot completions alone never exceed the SQ size. -/
+theorem pendingCQEs_bound_preserved {s a s'} (hstep : Step s a s') (h : s.pendingCQEs ≤ s.cap) :
+    s'.pendingCQEs ≤ s'.cap := by
+  induction hstep with
+  | prepMultishot _ _ _ hextra => simpa using hextra
+  | waitCQE _ _ _ _ => by_cases h' : s.pendingCQEs > 0 <;> simp [h'] <;> omega
+  | prep _ _ _ _ _ _ _ => simpa using h
+  | prepLinked _ _ _ _ _ _ _ => simpa using h
+  | submit _ _ => simpa using h
+  | reap _ _ _ _ => simpa using h
+  | closeRing _ => simpa using h
+
+theorem pendingCQEs_bound (s : RingState) (hr : Reachable s) : s.pendingCQEs ≤ s.cap := by
+  induction hr with
+  | init cap => simp [RingState.init]
+  | step _ hstep ih => exact pendingCQEs_bound_preserved hstep ih
 
 theorem cq_invariant (s : RingState) (hr : Reachable s) : CQInvariant s := by
   have hcap : s.sqPending + s.inFlight ≤ s.cap := capacity_invariant s hr
+  have hbound : s.pendingCQEs ≤ s.cap := pendingCQEs_bound s hr
   unfold CQInvariant; omega
 
 theorem bufId_monotone_preserved {s a s'} (hstep : Step s a s') (hmono : BufIdMonotone s) :
     BufIdMonotone s' := by
   induction hstep with
-  | prep _ bufIds _ _ _ _ _ hnew =>
+  | prep _ bufIds _ _ _ _ hnew =>
       intro b hb
       simp only [BufIdMonotone] at hmono ⊢
       simp only [List.mem_append] at hb
@@ -49,7 +69,7 @@ theorem bufId_monotone_preserved {s a s'} (hstep : Step s a s') (hmono : BufIdMo
         · have hlt := hmono b (List.mem_append.mpr (Or.inl hb)); omega
         · exact hnew b hb
       · have hlt := hmono b (List.mem_append.mpr (Or.inr hb)); omega
-  | prepLinked _ bufIds _ _ _ _ _ _ hnew =>
+  | prepLinked _ bufIds _ _ _ _ _ hnew =>
       intro b hb
       simp only [BufIdMonotone] at hmono ⊢
       simp only [List.mem_append] at hb
@@ -94,7 +114,7 @@ theorem bufId_monotone (s : RingState) (hr : Reachable s) : BufIdMonotone s := b
 theorem allBufsNodup_preserved {s a s'} (hstep : Step s a s') (hnd : AllBufsNodup s) :
     AllBufsNodup s' := by
   induction hstep with
-  | prep _ bufIds _ _ hnodup hbufs _ _ =>
+  | prep _ bufIds _ _ hnodup hbufs _ =>
       simp only [AllBufsNodup] at hnd ⊢
       rw [List.nodup_append] at hnd
       obtain ⟨hA, hC, hAC⟩ := hnd
@@ -107,7 +127,7 @@ theorem allBufsNodup_preserved {s a s'} (hstep : Step s a s') (hnd : AllBufsNodu
         rcases hb with hb | hb
         · exact hbufs b hb (hab ▸ List.mem_append.mpr (Or.inl ha))
         · exact hAC a ha b hb hab
-  | prepLinked _ bufIds _ _ hnodup hbufs _ _ _ =>
+  | prepLinked _ bufIds _ _ hnodup hbufs _ _ =>
       simp only [AllBufsNodup] at hnd ⊢
       rw [List.nodup_append] at hnd
       obtain ⟨hA, hC, hAC⟩ := hnd
@@ -155,9 +175,9 @@ theorem closeRing_requires_empty {s s' : RingState} (h : Step s .closeRing s') :
 theorem no_step_from_closed {s s' : RingState} {a : Action} (hphase : s.phase = .closed)
     (hstep : Step s a s') : False := by
   cases hstep with
-  | prep n bufIds hphase' hcap hnodup hbufs hchain _ =>
+  | prep n bufIds hphase' hcap hnodup hbufs _ =>
       rw [hphase] at hphase'; exact Phase.noConfusion hphase'
-  | prepLinked n bufIds hphase' hcap hnodup hbufs hchain hn _ =>
+  | prepLinked n bufIds hphase' hcap hnodup hbufs hn _ =>
       rw [hphase] at hphase'; exact Phase.noConfusion hphase'
   | submit hphase' hcap => rw [hphase] at hphase'; exact Phase.noConfusion hphase'
   | reap n bufIds hphase' h hbufs => rw [hphase] at hphase'; exact Phase.noConfusion hphase'
@@ -172,7 +192,7 @@ def BufferSafe (s : RingState) : Prop :=
 theorem buffer_disjointness (s : RingState) (_hr : Reachable s) : BufferSafe s := by
   intro n bufIds s' hstep
   cases hstep with
-  | prep _ _ _ _ hnodup hbufs _ _ => exact ⟨hnodup, hbufs⟩
+  | prep _ _ _ _ hnodup hbufs _ => exact ⟨hnodup, hbufs⟩
 
 /-- After submit, no chain is left open (the linked batch was submitted together). -/
 theorem submit_clears_chain {s s' : RingState} (h : Step s .submit s') : s'.chainOpen = false := by
@@ -189,11 +209,42 @@ theorem bridge_invariants (s : RingState) (hr : Reachable s) :
     CapacityInvariant s ∧ CQInvariant s :=
   ⟨capacity_invariant s hr, cq_invariant s hr⟩
 
+/-- Field projections of the `prep` transition. -/
+theorem prep_sqPending {s s' : RingState} {n : Nat} {bufIds : List Nat}
+    (h : Step s (.prep n bufIds) s') : s'.sqPending = s.sqPending + n := by
+  cases h with | prep _ _ _ _ _ _ _ => rfl
+
+theorem prep_pendingBufs {s s' : RingState} {n : Nat} {bufIds : List Nat}
+    (h : Step s (.prep n bufIds) s') : s'.pendingBufs = s.pendingBufs ++ bufIds := by
+  cases h with | prep _ _ _ _ _ _ _ => rfl
+
+theorem prep_inFlight_cap {s s' : RingState} {n : Nat} {bufIds : List Nat}
+    (h : Step s (.prep n bufIds) s') : s'.inFlight = s.inFlight ∧ s'.cap = s.cap := by
+  cases h with | prep _ _ _ _ _ _ _ => simp
+
+/-- Field projections of the `submit` transition. -/
+theorem submit_state {s s' : RingState} (h : Step s .submit s') :
+    s'.sqPending = 0 ∧ s'.inFlight = s.inFlight + s.sqPending ∧ s'.pendingBufs = [] ∧
+      s'.inFlightBufs = s.inFlightBufs ++ s.pendingBufs := by
+  cases h with | submit _ _ => simp
+
+/-- Every non-close step preserves `phase = .open`, so the *target* state is open. -/
+theorem step_target_open {s s' : RingState} {a : Action} (hstep : Step s a s') (hne : a ≠ .closeRing) :
+    s'.phase = .open := by
+  cases hstep with
+  | prep _ _ hphase _ _ _ _ => exact hphase
+  | prepLinked _ _ hphase _ _ _ _ _ => exact hphase
+  | submit hphase _ => exact hphase
+  | reap _ _ hphase _ _ => exact hphase
+  | waitCQE _ hphase _ _ => exact hphase
+  | prepMultishot _ hphase _ _ => exact hphase
+  | closeRing _ => exact absurd rfl hne
+
 theorem reachable_open_of_step {s s' : RingState} {a : Action} (_hr : Reachable s)
     (hstep : Step s a s') (hne : a ≠ .closeRing) : s.phase = .open := by
   cases hstep with
-  | prep _ _ hphase _ _ _ _ _ => exact hphase
-  | prepLinked _ _ hphase _ _ _ _ _ _ => exact hphase
+  | prep _ _ hphase _ _ _ _ => exact hphase
+  | prepLinked _ _ hphase _ _ _ _ _ => exact hphase
   | submit hphase _ => exact hphase
   | reap _ _ hphase _ _ => exact hphase
   | waitCQE _ hphase _ => exact hphase

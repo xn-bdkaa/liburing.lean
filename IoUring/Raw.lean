@@ -483,16 +483,24 @@ private def le32 (v : UInt32) : List UInt8 := (be32 v).reverse
 
 def loopback : UInt32 := 0x7f000001
 
-/-- Encode as a `struct sockaddr_in` / `sockaddr_in6` / `sockaddr_un`. -/
+/-- Encode as a `struct sockaddr_in` / `sockaddr_in6` / `sockaddr_un`.
+For `.inet6`, the address is zero-padded / truncated to exactly 16 bytes —
+use `inet6?` if you want a validated 16-byte address instead. -/
 def toBytes : SockAddr → ByteArray
   | .inet a p => ⟨#[2, 0] ++ (be16 p ++ be32 a ++ List.replicate 8 0).toArray⟩
   | .inet6 a p fl sc =>
-    let addr := (a.toList ++ List.replicate 16 0).take 16
-    ⟨#[10, 0] ++ (be16 p ++ be32 fl ++ addr ++ le32 sc).toArray⟩
+    -- ByteArray indexing instead of a 16+ cell List: pad/truncate to 16 bytes.
+    let addr : ByteArray := ⟨Array.range 16 |>.map fun i => if i < a.size then a.get! i else 0⟩
+    ⟨#[10, 0] ++ (be16 p ++ be32 fl).toArray⟩ ++ addr ++ ⟨(le32 sc).toArray⟩
   | .unix path =>
     let b := path.toUTF8
     let nul := if path.isEmpty || path.front == '\x00' then [] else [0]
     ⟨#[1, 0] ++ b.data ++ nul.toArray⟩
+
+/-- Validated IPv6 constructor: the address must be exactly 16 bytes. -/
+def inet6? (addr : ByteArray) (port : UInt16) (flowinfo : UInt32 := 0) (scopeId : UInt32 := 0) :
+    Option SockAddr :=
+  if addr.size == 16 then some (.inet6 addr port flowinfo scopeId) else none
 
 private def get (b : ByteArray) (i : Nat) : UInt32 := (b.get! i).toUInt32
 private def rd16 (b : ByteArray) (i : Nat) : UInt16 := ((get b i <<< 8) ||| get b (i + 1)).toUInt16
@@ -551,15 +559,21 @@ def fds? (c : Cmsg) : Option (Array Int32) :=
 
 private def align8 (n : Nat) : Nat := (n + 7) / 8 * 8
 
-/-- Encode as a control buffer (64-bit `cmsghdr` layout; the C shim asserts it). -/
-def encode (cs : Array Cmsg) : ByteArray :=
-  cs.foldl (init := .empty) fun acc c =>
-    let len := 16 + c.data.size
-    let hdr := leBytes len 8 ++ leBytes c.level.toNat 4 ++ leBytes c.type.toNat 4
-    let pad := List.replicate (align8 len - len) (0 : UInt8)
-    acc ++ ⟨hdr.toArray⟩ ++ c.data ++ ⟨pad.toArray⟩
+/-- Encode as a control buffer (64-bit `cmsghdr` layout; the C shim asserts it).
+`none` if any message's `cmsg_len` would exceed the UInt32 bound, instead of
+wrapping it. -/
+def encode (cs : Array Cmsg) : Option ByteArray :=
+  cs.foldl (init := some .empty) fun acc c =>
+    acc.bind fun buf =>
+      if 16 + c.data.size > 0xFFFFFFFF then none else
+        let len := 16 + c.data.size
+        let hdr := leBytes len 8 ++ leBytes c.level.toNat 4 ++ leBytes c.type.toNat 4
+        let pad := List.replicate (align8 len - len) (0 : UInt8)
+        some (buf ++ ⟨hdr.toArray⟩ ++ c.data ++ ⟨pad.toArray⟩)
 
-/-- Decode a control buffer as returned in `RecvMsg.control`. -/
+/-- Decode a control buffer as returned in `RecvMsg.control`.
+All arithmetic is on `Nat`, which is arbitrary precision, so the
+`off + len > b.size` bounds check cannot overflow. -/
 partial def decode (b : ByteArray) : Array Cmsg := go 0 #[]
 where
   go (off : Nat) (acc : Array Cmsg) : Array Cmsg :=
@@ -1065,9 +1079,10 @@ private opaque prepSendMsgBytes (ring : @& Ring) (fd : Int32) (buf addr control 
 `Cmsg.rights` to pass fds). The buffer comes back in `Cqe.buffers`. -/
 def prepSendMsg (ring : Ring) (fd : Int32) (buf : ByteArray) (dest : Option SockAddr := none)
     (control : Array Cmsg := #[]) (flags : UInt32 := 0) (userData : UInt64)
-    (sqeFlags : UInt8 := 0) : IO OpId :=
-  prepSendMsgBytes ring fd buf (dest.map (·.toBytes) |>.getD .empty) (Cmsg.encode control) flags
-    userData sqeFlags
+    (sqeFlags : UInt8 := 0) : IO OpId := do
+  let some cbuf := Cmsg.encode control
+    | throw <| IO.userError "prepSendMsg: control message too large for cmsg_len"
+  prepSendMsgBytes ring fd buf (dest.map (·.toBytes) |>.getD .empty) cbuf flags userData sqeFlags
 
 /-- Queue `recvmsg` of up to `nbytes` (and up to `controlLen` bytes of control
 data). Decode the completion with `RecvMsg.ofCqe?`; `buf` is reused as in `prepRead`. -/
@@ -1188,7 +1203,9 @@ opaque unregisterEventfd (ring : @& Ring) : IO Unit
 
 /-- Wait until at least `waitNr` completions are ready (giving up after
 `timeoutNs`; 0 = never), then consume up to `max` of them in one call.
-`waitNr = 0` doesn't wait. -/
+`waitNr = 0` doesn't wait.
+
+NOTE: with `waitNr > 0` this blocks the calling OS thread; see `waitCqe`. -/
 @[extern "lean_io_uring_wait_batch"]
 opaque waitBatch (ring : @& Ring) (waitNr max : UInt32) (timeoutNs : UInt64 := 0) : IO (Array Cqe)
 
@@ -1204,20 +1221,32 @@ opaque opSupported (ring : @& Ring) (opcode : UInt8) : IO Bool
 opaque submit (ring : @& Ring) : IO UInt32
 
 /-- `io_uring_queue_exit`: drain outstanding ops, unmap the rings, and close
-the ring fd. Afterwards the ring must not be used again; the finalizer then
-skips teardown. Fails with `EBUSY` if outstanding ops could not be drained. -/
+the ring fd. Afterwards the ring must not be used again: every other ring
+operation then fails with `EBADF` instead of touching unmapped memory or a
+reused fd. The finalizer skips teardown for an already-closed ring. Fails
+with `EBUSY` if outstanding ops could not be drained (ring left untouched). -/
 @[extern "lean_io_uring_queue_exit"]
 opaque close (ring : @& Ring) : IO Unit
 
-/-- `io_uring_submit_and_wait`: submit, then wait for at least `waitNr` completions. -/
+/-- `io_uring_submit_and_wait`: submit, then wait for at least `waitNr` completions.
+
+NOTE: like `waitCqe`, this blocks the OS thread. Lean's IO runtime has a fixed
+worker pool, so don't block all workers on rings — run such waits on a
+dedicated thread or prefer non-blocking `peekCqe`/`peekBatch`. -/
 @[extern "lean_io_uring_submit_and_wait"]
 opaque submitAndWait (ring : @& Ring) (waitNr : UInt32) : IO UInt32
 
-/-- Block until a completion is available, then consume it. -/
+/-- Block until a completion is available, then consume it.
+
+NOTE: blocks the calling OS thread. Lean runs IO on a fixed-size worker pool,
+so blocking every worker on `waitCqe` deadlocks the runtime — run blocking
+waits on a dedicated thread, or drive the ring with non-blocking `peekCqe`. -/
 @[extern "lean_io_uring_wait_cqe"]
 opaque waitCqe (ring : @& Ring) : IO Cqe
 
-/-- Wait at most `ns` nanoseconds for a completion; `none` on timeout. -/
+/-- Wait at most `ns` nanoseconds for a completion; `none` on timeout.
+
+NOTE: blocks the calling OS thread (up to `ns`); see `waitCqe`. -/
 @[extern "lean_io_uring_wait_cqe_timeout"]
 opaque waitCqeTimeout (ring : @& Ring) (ns : UInt64) : IO (Option Cqe)
 

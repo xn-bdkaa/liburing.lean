@@ -10,7 +10,8 @@ tracking) and `IoUring.Proofs` (invariant proofs). Pure `Prop` — no FFI, no IO
 ## Actions
 
 * `prep n bufIds` — queue n SQEs with buffer leases
-* `prepLinked n bufIds` — queue n SQEs as a linked chain (IOSQE_IO_LINK on all but last)
+* `prepLinked n bufIds` — queue n SQEs with IOSQE_IO_LINK on all of them (chain stays
+  open: `chainOpen := true`, closed by a subsequent `prep` or `submit`)
 * `submit` — submit all pending
 * `reap n bufIds` — reap n completions, release their buffers
 * `waitCQE bufIds` — submit-and-wait for one CQE
@@ -54,12 +55,15 @@ inductive Action where
   deriving Repr
 
 inductive Step : RingState → Action → RingState → Prop where
+  -- `n` is the number of SQEs queued; `bufIds` the leased buffer IDs. Their lengths
+  -- are deliberately unlinked: vectored ops (readv/writev) lease one buffer per
+  -- SQE, single-buffer ops lease one per call. A plain `prep` closes any open
+  -- chain (chainOpen := false), matching the shim's chain_open = last SQE had LINK.
   | prep (s : RingState) (n : Nat) (bufIds : List Nat)
       (hphase : s.phase = .open)
       (hcap : s.sqPending + n + s.inFlight ≤ s.cap)
       (hnodup : bufIds.Nodup)
       (hbufs : List.Disjoint bufIds (s.pendingBufs ++ s.inFlightBufs))
-      (hchain : s.chainOpen = false)
       (hnew : ∀ b ∈ bufIds, b < s.nextBufId + bufIds.length) :
       Step s (.prep n bufIds) { s with
         sqPending := s.sqPending + n
@@ -71,7 +75,6 @@ inductive Step : RingState → Action → RingState → Prop where
       (hcap : s.sqPending + n + s.inFlight ≤ s.cap)
       (hnodup : bufIds.Nodup)
       (hbufs : List.Disjoint bufIds (s.pendingBufs ++ s.inFlightBufs))
-      (hchain : s.chainOpen = false)
       (hn : n > 0)
       (hnew : ∀ b ∈ bufIds, b < s.nextBufId + bufIds.length) :
       Step s (.prepLinked n bufIds) { s with
@@ -98,18 +101,23 @@ inductive Step : RingState → Action → RingState → Prop where
   | waitCQE (s : RingState) (bufIds : List Nat)
       (hphase : s.phase = .open)
       (h : s.inFlight + s.pendingCQEs > 0 ∨ s.sqPending > 0)
-      (hbufs : ∀ b, b ∈ bufIds → b ∈ s.inFlightBufs) :
+      -- waitCQE flushes pendingBufs too, so leased buffers may come from either list
+      (hbufs : ∀ b, b ∈ bufIds → b ∈ s.inFlightBufs ++ s.pendingBufs) :
       Step s (.waitCQE bufIds) { s with
         sqPending := 0
-        inFlight := s.inFlight + s.sqPending - 1
+        -- Reaping an already-posted multishot CQE (pendingCQEs > 0) retires that
+        -- completion only; otherwise one of the just-submitted SQEs completes.
+        inFlight := if s.pendingCQEs > 0 then s.inFlight + s.sqPending
+                    else s.inFlight + s.sqPending - 1
         pendingBufs := []
+        pendingCQEs := if s.pendingCQEs > 0 then s.pendingCQEs - 1 else s.pendingCQEs
         inFlightBufs := (s.inFlightBufs ++ s.pendingBufs).filter (· ∉ bufIds)
-        pendingCQEs := s.pendingCQEs
         chainOpen := false }
   | prepMultishot (s : RingState) (extra : Nat)
       (hphase : s.phase = .open)
       (hcap : s.sqPending + 1 + s.inFlight ≤ s.cap)
-      (hextra : extra ≤ s.cap) :
+      -- Keep pendingCQEs ≤ cap so that inFlight + pendingCQEs ≤ 2*cap (CQ ring size)
+      (hextra : s.pendingCQEs + extra ≤ s.cap) :
       Step s (.prepMultishot extra) { s with
         sqPending := s.sqPending + 1
         pendingCQEs := s.pendingCQEs + extra

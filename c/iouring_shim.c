@@ -154,13 +154,13 @@ typedef struct {
 
 typedef struct ring_s {
   struct io_uring ring;
-  uint32_t features;
+  uint32_t features;   // IORING_FEAT_* reported by the kernel at setup
   // Registered (fixed) buffers: ring-owned memory, `fbuf_count` x `fbuf_size`.
   void *fbuf_mem;
   size_t fbuf_count, fbuf_size, fbuf_maplen;
   size_t fbuf_inflight;  // queued ops using fixed buffers
   bufring_t *brs;        // provided buffer rings
-  size_t nbrs;   // IORING_FEAT_* reported by the kernel at setup
+  size_t nbrs;           // number of entries in brs
   optable_t ops;       // ops prepared but not yet completed
   uint64_t next_id;    // next OpId; starts at 1
   uint8_t chain_open;  // last prepared SQE has IOSQE_IO_LINK / IOSQE_IO_HARDLINK
@@ -385,6 +385,42 @@ static inline lean_obj_res io_unit(void) {
   return lean_io_result_mk_ok(lean_box(0));
 }
 
+// A ring explicitly closed via lean_io_uring_queue_exit has its kernel
+// mappings unmapped and its fd closed; any further operation would touch
+// unmapped memory or a reused fd. Reject with EBADF.
+#define CHECK_ALIVE(r) do { if ((r)->exited) return io_errno(EBADF); } while (0)
+
+// Bind the C string of a path argument, rejecting embedded NUL bytes with
+// EINVAL (the kernel would silently truncate the path at the first '\0').
+// On failure *err is set and NULL is returned. Borrows `s`.
+static inline const char *path_cstr(b_lean_obj_arg s, lean_object **err) {
+  const char *p = lean_string_cstr(s);
+  // lean_string_size is a raw size_t: byte length *including* the '\0'
+  // terminator (lean.h), so a NUL-free path has strlen(p) + 1 == lean_string_size(s).
+  if (strlen(p) + 1 != lean_string_size(s)) {
+    *err = io_errno(EINVAL);
+    return NULL;
+  }
+  return p;
+}
+
+// Validate a path argument before any op record is created, and bind its C
+// string as <p>_c. On failure the owned `p` is released and the error returned.
+#define PATH_CHECK(p)                                                          \
+  lean_object *p##_err = NULL;                                                 \
+  const char *p##_c = path_cstr((p), &p##_err);                                \
+  if (!p##_c) { lean_dec(p); return p##_err; }
+
+// Two-path variant: binds <p>_c and <q>_c, releasing both owned strings on failure.
+#define PATH2_CHECK(p, q)                                                      \
+  lean_object *p##_err = NULL, *q##_err = NULL;                                \
+  const char *p##_c = path_cstr((p), &p##_err);                                \
+  const char *q##_c = path_cstr((q), &q##_err);                                \
+  if (!p##_c || !q##_c) {                                                      \
+    lean_dec(p); lean_dec(q);                                                  \
+    return p##_c ? q##_err : p##_err;                                          \
+  }
+
 /* ---------- op records and SQE acquisition ---------- */
 
 // Takes ownership of `obj` and `keep` (either may be NULL); releases them on failure.
@@ -407,8 +443,10 @@ static op_t *op_new(uint64_t user_data, uint8_t kind, lean_object *obj, lean_obj
 static struct io_uring_sqe *op_sqe(ring_t *r, op_t *op, uint8_t sqe_flags, lean_object **err) {
   int e = 0;
   struct io_uring_sqe *sqe = NULL;
+  if (r->exited) { e = EBADF; goto fail; }
   if (sqe_flags & ~ALLOWED_SQE_FLAGS) { e = EINVAL; goto fail; }
-  op->id = r->next_id++;
+  op->id = r->next_id;
+  if (++r->next_id == 0) r->next_id = 1;  // 0 is reserved (empty slot / internal cancels)
   if ((e = optable_put(&r->ops, op->id, op))) goto fail;
   sqe = io_uring_get_sqe(&r->ring);
   if (!sqe) {
@@ -651,7 +689,9 @@ LEAN_EXPORT lean_obj_res lean_io_uring_queue_init_params(uint32_t entries, uint3
   return lean_io_result_mk_ok(lean_alloc_external(g_ring_class, r));
 }
 
-// Immutable facts about a ring, fixed at setup.
+// Immutable facts about a ring, fixed at setup. These only read fields of the
+// embedded struct io_uring (never the mmap'd rings), so they stay valid after
+// an explicit close and are deliberately not CHECK_ALIVE-guarded.
 LEAN_EXPORT uint32_t lean_io_uring_features(b_lean_obj_arg rg) { return ring_of(rg)->features; }
 LEAN_EXPORT uint32_t lean_io_uring_setup_flags(b_lean_obj_arg rg) { return ring_of(rg)->ring.flags; }
 LEAN_EXPORT uint32_t lean_io_uring_sq_entries(b_lean_obj_arg rg) { return ring_of(rg)->ring.sq.ring_entries; }
@@ -660,6 +700,7 @@ LEAN_EXPORT uint32_t lean_io_uring_ring_fd(b_lean_obj_arg rg) { return (uint32_t
 
 // Ring.enable (ring : @& Ring) : IO Unit   -- for rings set up with R_DISABLED
 LEAN_EXPORT lean_obj_res lean_io_uring_enable(b_lean_obj_arg rg, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   int e = io_uring_enable_rings(&ring_of(rg)->ring);
   if (e < 0) return io_errno(-e);
   return io_unit();
@@ -667,6 +708,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_enable(b_lean_obj_arg rg, lean_obj_arg w)
 
 // Ring.getEvents (ring : @& Ring) : IO Unit   -- flush deferred completions (DEFER_TASKRUN)
 LEAN_EXPORT lean_obj_res lean_io_uring_get_events(b_lean_obj_arg rg, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   int e = io_uring_get_events(&ring_of(rg)->ring);
   if (e < 0) return io_errno(-e);
   return io_unit();
@@ -693,6 +735,7 @@ static inline struct __kernel_timespec ns_to_ts(uint64_t ns) {
 // Ring.prepNop (ring : @& Ring) (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_nop(b_lean_obj_arg rg, uint64_t user_data,
                                                 uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_nop(sqe);
@@ -705,6 +748,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_read(b_lean_obj_arg rg, uint32_t fd,
                                                  uint32_t nbytes, uint64_t offset,
                                                  uint64_t user_data, uint8_t sqe_flags,
                                                  lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   buf = read_buf(buf, nbytes);
   BEGIN(OP_READ, buf, NULL)
   SQE()
@@ -717,6 +761,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_read(b_lean_obj_arg rg, uint32_t fd,
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_write(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg buf,
                                                   uint64_t offset, uint64_t user_data,
                                                   uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_WRITE, buf, NULL)
   SQE()
   io_uring_prep_write(sqe, (int32_t)fd, lean_sarray_cptr(buf),
@@ -731,17 +776,22 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_readv(b_lean_obj_arg rg, uint32_t fd
                                                   b_lean_obj_arg lens, uint64_t offset,
                                                   uint64_t user_data, uint8_t sqe_flags,
                                                   lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   size_t n = lean_array_size(bufs);
   if (n != lean_array_size(lens) || n > IOV_MAX) {
     lean_dec(bufs);
     return io_errno(EINVAL);
   }
+  lean_object *out = lean_alloc_array(n, n);
+  // BEGIN owns `out` from here on (releases it if op_new fails).
+  BEGIN(OP_READV, out, NULL)
+  // Allocate iov only after the op record exists, so a malloc failure can
+  // release it together with the op instead of leaking it.
   struct iovec *iov = malloc((n ? n : 1) * sizeof *iov);
   if (!iov) {
-    lean_dec(bufs);
+    op_release(op);
     return io_errno(ENOMEM);
   }
-  lean_object *out = lean_alloc_array(n, n);
   // Steal elements from an unshared input array so they can stay exclusive.
   int steal = lean_is_exclusive(bufs);
   for (size_t i = 0; i < n; i++) {
@@ -754,7 +804,6 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_readv(b_lean_obj_arg rg, uint32_t fd
     iov[i] = (struct iovec){ lean_sarray_cptr(b), len };
   }
   lean_dec(bufs);
-  BEGIN(OP_READV, out, NULL)
   op->iov = iov;
   op->niov = (unsigned)n;
   SQE()
@@ -767,21 +816,25 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_readv(b_lean_obj_arg rg, uint32_t fd
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_writev(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg bufs,
                                                    uint64_t offset, uint64_t user_data,
                                                    uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   size_t n = lean_array_size(bufs);
   if (n > IOV_MAX) {
     lean_dec(bufs);
     return io_errno(EINVAL);
   }
+  // BEGIN owns `bufs` from here on (releases it if op_new fails).
+  BEGIN(OP_WRITEV, bufs, NULL)
+  // Allocate iov only after the op record exists, so a malloc failure can
+  // release it together with the op instead of leaking it.
   struct iovec *iov = malloc((n ? n : 1) * sizeof *iov);
   if (!iov) {
-    lean_dec(bufs);
+    op_release(op);
     return io_errno(ENOMEM);
   }
   for (size_t i = 0; i < n; i++) {
     lean_object *b = lean_array_get_core(bufs, i);
     iov[i] = (struct iovec){ lean_sarray_cptr(b), lean_sarray_size(b) };
   }
-  BEGIN(OP_WRITEV, bufs, NULL)
   op->iov = iov;
   op->niov = (unsigned)n;
   SQE()
@@ -794,6 +847,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_writev(b_lean_obj_arg rg, uint32_t f
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_fsync(b_lean_obj_arg rg, uint32_t fd, uint32_t fsync_flags,
                                                   uint64_t user_data, uint8_t sqe_flags,
                                                   lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_fsync(sqe, (int32_t)fd, fsync_flags);
@@ -806,6 +860,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_fallocate(b_lean_obj_arg rg, uint32_
                                                       uint64_t offset, uint64_t len,
                                                       uint64_t user_data, uint8_t sqe_flags,
                                                       lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_fallocate(sqe, (int32_t)fd, (int)mode, offset, len);
@@ -819,10 +874,12 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_statx(b_lean_obj_arg rg, uint32_t di
                                                   uint32_t flags, uint32_t mask,
                                                   uint64_t user_data, uint8_t sqe_flags,
                                                   lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
+  PATH_CHECK(path)
   lean_object *buf = lean_alloc_sarray(1, 0, sizeof(struct statx));
   BEGIN(OP_STATX, buf, path)
   SQE()
-  io_uring_prep_statx(sqe, (int32_t)dirfd, lean_string_cstr(path), (int)flags, mask,
+  io_uring_prep_statx(sqe, (int32_t)dirfd, path_c, (int)flags, mask,
                       (struct statx *)lean_sarray_cptr(buf));
   RETURN_ID();
 }
@@ -833,15 +890,18 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_openat(b_lean_obj_arg rg, uint32_t d
                                                    uint32_t flags, uint32_t mode,
                                                    uint64_t user_data, uint8_t sqe_flags,
                                                    lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
+  PATH_CHECK(path)
   BEGIN(OP_PLAIN, NULL, path)
   SQE()
-  io_uring_prep_openat(sqe, (int32_t)dirfd, lean_string_cstr(path), (int)flags, (mode_t)mode);
+  io_uring_prep_openat(sqe, (int32_t)dirfd, path_c, (int)flags, (mode_t)mode);
   RETURN_ID();
 }
 
 // Ring.prepClose (ring : @& Ring) (fd : Int32) (userData : UInt64) (sqeFlags : UInt8) : IO OpId
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_close(b_lean_obj_arg rg, uint32_t fd, uint64_t user_data,
                                                   uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_close(sqe, (int32_t)fd);
@@ -856,6 +916,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_close(b_lean_obj_arg rg, uint32_t fd
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_timeout(b_lean_obj_arg rg, uint64_t ns, uint32_t count,
                                                     uint32_t flags, uint64_t user_data,
                                                     uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   op->ts = ns_to_ts(ns);
   SQE()
@@ -868,6 +929,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_timeout(b_lean_obj_arg rg, uint64_t 
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_link_timeout(b_lean_obj_arg rg, uint64_t ns, uint32_t flags,
                                                          uint64_t user_data, uint8_t sqe_flags,
                                                          lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   op->ts = ns_to_ts(ns);
   SQE()
@@ -880,6 +942,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_link_timeout(b_lean_obj_arg rg, uint
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_timeout_remove(b_lean_obj_arg rg, uint64_t target,
                                                            uint32_t flags, uint64_t user_data,
                                                            uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_timeout_remove(sqe, target, flags);
@@ -892,6 +955,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_timeout_update(b_lean_obj_arg rg, ui
                                                            uint64_t ns, uint32_t flags,
                                                            uint64_t user_data, uint8_t sqe_flags,
                                                            lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   op->ts = ns_to_ts(ns);
   SQE()
@@ -904,6 +968,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_timeout_update(b_lean_obj_arg rg, ui
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_cancel(b_lean_obj_arg rg, uint64_t target, uint32_t flags,
                                                    uint64_t user_data, uint8_t sqe_flags,
                                                    lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_cancel64(sqe, target, (int)flags);
@@ -917,6 +982,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_cancel(b_lean_obj_arg rg, uint64_t t
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_socket(b_lean_obj_arg rg, uint32_t domain, uint32_t type,
                                                    uint32_t protocol, uint64_t user_data,
                                                    uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_socket(sqe, (int)domain, (int)type, (int)protocol, 0);
@@ -929,6 +995,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_socket(b_lean_obj_arg rg, uint32_t d
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_connect(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg addr,
                                                     uint64_t user_data, uint8_t sqe_flags,
                                                     lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, addr)
   SQE()
   io_uring_prep_connect(sqe, (int32_t)fd, (const struct sockaddr *)lean_sarray_cptr(addr),
@@ -939,6 +1006,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_connect(b_lean_obj_arg rg, uint32_t 
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_bind(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg addr,
                                                  uint64_t user_data, uint8_t sqe_flags,
                                                  lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, addr)
   SQE()
   io_uring_prep_bind(sqe, (int32_t)fd, (const struct sockaddr *)lean_sarray_cptr(addr),
@@ -951,6 +1019,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_bind(b_lean_obj_arg rg, uint32_t fd,
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_listen(b_lean_obj_arg rg, uint32_t fd, uint32_t backlog,
                                                    uint64_t user_data, uint8_t sqe_flags,
                                                    lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_listen(sqe, (int32_t)fd, (int)backlog);
@@ -963,6 +1032,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_listen(b_lean_obj_arg rg, uint32_t f
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_accept(b_lean_obj_arg rg, uint32_t fd, uint32_t flags,
                                                    uint8_t want_peer, uint64_t user_data,
                                                    uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   lean_object *buf = want_peer ? lean_alloc_sarray(1, 0, sizeof(struct sockaddr_storage)) : NULL;
   BEGIN(want_peer ? OP_ACCEPT : OP_PLAIN, buf, NULL)
   op->addrlen = sizeof(struct sockaddr_storage);
@@ -979,6 +1049,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_accept(b_lean_obj_arg rg, uint32_t f
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_multishot_accept(b_lean_obj_arg rg, uint32_t fd,
                                                              uint32_t flags, uint64_t user_data,
                                                              uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_multishot_accept(sqe, (int32_t)fd, NULL, NULL, (int)flags);
@@ -990,6 +1061,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_multishot_accept(b_lean_obj_arg rg, 
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_send(b_lean_obj_arg rg, uint32_t fd, lean_obj_arg buf,
                                                  uint32_t flags, uint64_t user_data,
                                                  uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_WRITE, buf, NULL)
   SQE()
   io_uring_prep_send(sqe, (int32_t)fd, lean_sarray_cptr(buf), lean_sarray_size(buf), (int)flags);
@@ -1003,6 +1075,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_recv(b_lean_obj_arg rg, uint32_t fd,
                                                  uint32_t nbytes, uint32_t flags,
                                                  uint64_t user_data, uint8_t sqe_flags,
                                                  lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   buf = read_buf(buf, nbytes);
   BEGIN(OP_READ, buf, NULL)
   SQE()
@@ -1015,6 +1088,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_recv(b_lean_obj_arg rg, uint32_t fd,
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_shutdown(b_lean_obj_arg rg, uint32_t fd, uint32_t how,
                                                      uint64_t user_data, uint8_t sqe_flags,
                                                      lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_shutdown(sqe, (int32_t)fd, (int)how);
@@ -1033,6 +1107,7 @@ static int *fd_array(b_lean_obj_arg fds) {
 
 // Ring.registerFiles (ring : @& Ring) (fds : @& Array Int32) : IO Unit
 LEAN_EXPORT lean_obj_res lean_io_uring_register_files(b_lean_obj_arg rg, b_lean_obj_arg fds, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   int *a = fd_array(fds);
   if (!a) return io_errno(ENOMEM);
   int e = io_uring_register_files(&ring_of(rg)->ring, a, (unsigned)lean_array_size(fds));
@@ -1042,6 +1117,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_register_files(b_lean_obj_arg rg, b_lean_
 
 // Ring.registerFilesSparse (ring : @& Ring) (n : UInt32) : IO Unit
 LEAN_EXPORT lean_obj_res lean_io_uring_register_files_sparse(b_lean_obj_arg rg, uint32_t n, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   int e = io_uring_register_files_sparse(&ring_of(rg)->ring, n);
   return e < 0 ? io_errno(-e) : io_unit();
 }
@@ -1049,6 +1125,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_register_files_sparse(b_lean_obj_arg rg, 
 // Ring.updateFiles (ring : @& Ring) (off : UInt32) (fds : @& Array Int32) : IO UInt32
 LEAN_EXPORT lean_obj_res lean_io_uring_update_files(b_lean_obj_arg rg, uint32_t off, b_lean_obj_arg fds,
                                                     lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   int *a = fd_array(fds);
   if (!a) return io_errno(ENOMEM);
   int n = io_uring_register_files_update(&ring_of(rg)->ring, off, a, (unsigned)lean_array_size(fds));
@@ -1058,6 +1135,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_update_files(b_lean_obj_arg rg, uint32_t 
 
 // Ring.unregisterFiles (ring : @& Ring) : IO Unit
 LEAN_EXPORT lean_obj_res lean_io_uring_unregister_files(b_lean_obj_arg rg, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   int e = io_uring_unregister_files(&ring_of(rg)->ring);
   return e < 0 ? io_errno(-e) : io_unit();
 }
@@ -1069,9 +1147,11 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_openat_direct(b_lean_obj_arg rg, uin
                                                           uint32_t mode, uint32_t file_index,
                                                           uint64_t user_data, uint8_t sqe_flags,
                                                           lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
+  PATH_CHECK(path)
   BEGIN(OP_PLAIN, NULL, path)
   SQE()
-  io_uring_prep_openat_direct(sqe, (int32_t)dirfd, lean_string_cstr(path), (int)flags,
+  io_uring_prep_openat_direct(sqe, (int32_t)dirfd, path_c, (int)flags,
                               (mode_t)mode, file_index);
   RETURN_ID();
 }
@@ -1082,6 +1162,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_socket_direct(b_lean_obj_arg rg, uin
                                                           uint32_t type, uint32_t protocol,
                                                           uint32_t file_index, uint64_t user_data,
                                                           uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_socket_direct(sqe, (int)domain, (int)type, (int)protocol, file_index, 0);
@@ -1093,6 +1174,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_socket_direct(b_lean_obj_arg rg, uin
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_accept_direct(b_lean_obj_arg rg, uint32_t fd, uint32_t flags,
                                                           uint32_t file_index, uint64_t user_data,
                                                           uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_accept_direct(sqe, (int32_t)fd, NULL, NULL, (int)flags, file_index);
@@ -1103,6 +1185,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_accept_direct(b_lean_obj_arg rg, uin
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_close_direct(b_lean_obj_arg rg, uint32_t file_index,
                                                          uint64_t user_data, uint8_t sqe_flags,
                                                          lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_close_direct(sqe, file_index);
@@ -1124,6 +1207,7 @@ static void *map_anon(size_t len, size_t *maplen) {
 // Allocates `count` ring-owned buffers of `size` bytes and registers them.
 LEAN_EXPORT lean_obj_res lean_io_uring_register_buffers(b_lean_obj_arg rg, uint32_t count, uint32_t size,
                                                         lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   if (r->fbuf_mem) return io_errno(EBUSY);
   if (count == 0 || size == 0 || count > (1u << 14) || size > (1u << 30)) return io_errno(EINVAL);
@@ -1145,6 +1229,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_register_buffers(b_lean_obj_arg rg, uint3
 
 // Ring.unregisterBuffers (ring : @& Ring) : IO Unit   -- EBUSY while fixed-buffer ops are queued
 LEAN_EXPORT lean_obj_res lean_io_uring_unregister_buffers(b_lean_obj_arg rg, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   if (!r->fbuf_mem) return io_errno(ENXIO);
   if (r->fbuf_inflight) return io_errno(EBUSY);
@@ -1165,6 +1250,7 @@ static char *fbuf_range(ring_t *r, uint32_t idx, uint32_t off, uint32_t len) {
 // Ring.fixedBufferRead (ring : @& Ring) (idx off len : UInt32) : IO ByteArray
 LEAN_EXPORT lean_obj_res lean_io_uring_fixed_buffer_read(b_lean_obj_arg rg, uint32_t idx, uint32_t off,
                                                          uint32_t len, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   char *p = fbuf_range(ring_of(rg), idx, off, len);
   if (!p) return io_errno(EINVAL);
   lean_object *b = lean_alloc_sarray(1, len, len);
@@ -1175,6 +1261,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_fixed_buffer_read(b_lean_obj_arg rg, uint
 // Ring.fixedBufferWrite (ring : @& Ring) (idx off : UInt32) (data : @& ByteArray) : IO Unit
 LEAN_EXPORT lean_obj_res lean_io_uring_fixed_buffer_write(b_lean_obj_arg rg, uint32_t idx, uint32_t off,
                                                           b_lean_obj_arg data, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   size_t n = lean_sarray_size(data);
   if (n > UINT32_MAX) return io_errno(EINVAL);
   char *p = fbuf_range(ring_of(rg), idx, off, (uint32_t)n);
@@ -1189,6 +1276,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_fixed_buffer_write(b_lean_obj_arg rg, uin
   LEAN_EXPORT lean_obj_res name(b_lean_obj_arg rg, uint32_t fd, uint32_t idx, uint32_t boff,      \
                                 uint32_t len, uint64_t offset, uint64_t user_data,               \
                                 uint8_t sqe_flags, lean_obj_arg w) {                             \
+    CHECK_ALIVE(ring_of(rg));                                                                    \
     char *p = fbuf_range(ring_of(rg), idx, boff, len);                                           \
     if (!p) return io_errno(EINVAL);                                                             \
     BEGIN(OP_PLAIN, NULL, NULL)                                                                  \
@@ -1206,6 +1294,7 @@ FIXED_RW(lean_io_uring_prep_write_fixed, io_uring_prep_write_fixed)
 // `count` (a power of two, at most 32768) ring-owned buffers of `size` bytes.
 LEAN_EXPORT lean_obj_res lean_io_uring_setup_buf_ring(b_lean_obj_arg rg, uint16_t bgid, uint32_t count,
                                                       uint32_t size, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   if (find_br(r, bgid)) return io_errno(EEXIST);
   if (count == 0 || count > 32768 || (count & (count - 1)) || size == 0 || size > (1u << 30))
@@ -1229,6 +1318,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_setup_buf_ring(b_lean_obj_arg rg, uint16_
 
 // Ring.freeBufRing (ring : @& Ring) (bgid : UInt16) : IO Unit   -- EBUSY while ops select from it
 LEAN_EXPORT lean_obj_res lean_io_uring_free_buf_ring(b_lean_obj_arg rg, uint16_t bgid, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   bufring_t *g = find_br(r, bgid);
   if (!g) return io_errno(ENOENT);
@@ -1256,6 +1346,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_read_select(b_lean_obj_arg rg, uint3
                                                         uint32_t nbytes, uint64_t offset,
                                                         uint64_t user_data, uint8_t sqe_flags,
                                                         lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   SELECT_BEGIN()
   SQE()
   io_uring_prep_read(sqe, (int32_t)fd, NULL, nbytes, offset);
@@ -1268,6 +1359,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_read_select(b_lean_obj_arg rg, uint3
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_recv_select(b_lean_obj_arg rg, uint32_t fd, uint16_t bgid,
                                                         uint32_t flags, uint64_t user_data,
                                                         uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   SELECT_BEGIN()
   SQE()
   io_uring_prep_recv(sqe, (int32_t)fd, NULL, 0, (int)flags);
@@ -1280,6 +1372,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_recv_select(b_lean_obj_arg rg, uint3
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_recv_multishot(b_lean_obj_arg rg, uint32_t fd, uint16_t bgid,
                                                            uint32_t flags, uint64_t user_data,
                                                            uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   SELECT_BEGIN()
   SQE()
   io_uring_prep_recv_multishot(sqe, (int32_t)fd, NULL, 0, (int)flags);
@@ -1294,6 +1387,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_recv_multishot(b_lean_obj_arg rg, ui
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_poll_add(b_lean_obj_arg rg, uint32_t fd, uint32_t mask,
                                                      uint64_t user_data, uint8_t sqe_flags,
                                                      lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_poll_add(sqe, (int32_t)fd, mask);
@@ -1303,6 +1397,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_poll_add(b_lean_obj_arg rg, uint32_t
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_poll_multishot(b_lean_obj_arg rg, uint32_t fd, uint32_t mask,
                                                            uint64_t user_data, uint8_t sqe_flags,
                                                            lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_poll_multishot(sqe, (int32_t)fd, mask);
@@ -1313,6 +1408,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_poll_multishot(b_lean_obj_arg rg, ui
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_poll_remove(b_lean_obj_arg rg, uint64_t target,
                                                         uint64_t user_data, uint8_t sqe_flags,
                                                         lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_poll_remove(sqe, target);
@@ -1326,6 +1422,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_poll_remove(b_lean_obj_arg rg, uint6
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_poll_update(b_lean_obj_arg rg, uint64_t target, uint32_t mask,
                                                         uint32_t flags, uint64_t user_data,
                                                         uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   if (flags & ~(IORING_POLL_ADD_MULTI | IORING_POLL_ADD_LEVEL)) return io_errno(EINVAL);
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
@@ -1342,6 +1439,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_sendto(b_lean_obj_arg rg, uint32_t f
                                                    lean_obj_arg addr, uint32_t flags,
                                                    uint64_t user_data, uint8_t sqe_flags,
                                                    lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_WRITE, buf, addr)
   SQE()
   io_uring_prep_sendto(sqe, (int32_t)fd, lean_sarray_cptr(buf), lean_sarray_size(buf), (int)flags,
@@ -1357,6 +1455,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_sendmsg(b_lean_obj_arg rg, uint32_t 
                                                     lean_obj_arg addr, lean_obj_arg ctl,
                                                     uint32_t flags, uint64_t user_data,
                                                     uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_SENDMSG, buf, NULL)
   op->aux[0] = addr;
   op->aux[1] = ctl;
@@ -1380,6 +1479,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_recvmsg(b_lean_obj_arg rg, uint32_t 
                                                     uint32_t nbytes, uint32_t ctl_len, uint32_t flags,
                                                     uint64_t user_data, uint8_t sqe_flags,
                                                     lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   buf = read_buf(buf, nbytes);
   BEGIN(OP_RECVMSG, buf, NULL)
   lean_object *name = lean_alloc_sarray(1, 0, sizeof(struct sockaddr_storage));
@@ -1404,6 +1504,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_recvmsg_multishot(b_lean_obj_arg rg,
                                                               uint16_t bgid, uint32_t ctl_len,
                                                               uint32_t flags, uint64_t user_data,
                                                               uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   if (!find_br(ring_of(rg), bgid)) return io_errno(ENOENT);
   BEGIN(OP_SELECT, NULL, NULL)
   op->bgid = bgid;
@@ -1423,6 +1524,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_setsockopt(b_lean_obj_arg rg, uint32
                                                        uint32_t optname, lean_obj_arg value,
                                                        uint64_t user_data, uint8_t sqe_flags,
                                                        lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, value)
   SQE()
   io_uring_prep_cmd_sock(sqe, SOCKET_URING_OP_SETSOCKOPT, (int32_t)fd, (int)level, (int)optname,
@@ -1436,6 +1538,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_getsockopt(b_lean_obj_arg rg, uint32
                                                        uint32_t optname, uint32_t len,
                                                        uint64_t user_data, uint8_t sqe_flags,
                                                        lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   lean_object *buf = lean_alloc_sarray(1, 0, len);
   BEGIN(OP_READ, buf, NULL)
   SQE()
@@ -1448,6 +1551,8 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_getsockopt(b_lean_obj_arg rg, uint32
 
 #define PATH_OP(name, args, prep_call)                                                  \
   LEAN_EXPORT lean_obj_res name args {                                                  \
+    PATH_CHECK(path)                                                                    \
+    if (ring_of(rg)->exited) { lean_dec(path); return io_errno(EBADF); }                \
     BEGIN(OP_PLAIN, NULL, path)                                                         \
     SQE()                                                                               \
     prep_call;                                                                          \
@@ -1458,16 +1563,18 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_getsockopt(b_lean_obj_arg rg, uint32
 PATH_OP(lean_io_uring_prep_mkdirat,
         (b_lean_obj_arg rg, uint32_t dirfd, lean_obj_arg path, uint32_t mode, uint64_t user_data,
          uint8_t sqe_flags, lean_obj_arg w),
-        io_uring_prep_mkdirat(sqe, (int32_t)dirfd, lean_string_cstr(path), (mode_t)mode))
+        io_uring_prep_mkdirat(sqe, (int32_t)dirfd, path_c, (mode_t)mode))
 
 // Ring.prepUnlinkat (ring) (dirfd : Int32) (path : String) (flags : UInt32) (userData) (sqeFlags)
 PATH_OP(lean_io_uring_prep_unlinkat,
         (b_lean_obj_arg rg, uint32_t dirfd, lean_obj_arg path, uint32_t flags, uint64_t user_data,
          uint8_t sqe_flags, lean_obj_arg w),
-        io_uring_prep_unlinkat(sqe, (int32_t)dirfd, lean_string_cstr(path), (int)flags))
+        io_uring_prep_unlinkat(sqe, (int32_t)dirfd, path_c, (int)flags))
 
 #define PATH2_OP(name, args, prep_call)                                                 \
   LEAN_EXPORT lean_obj_res name args {                                                  \
+    PATH2_CHECK(path, path2)                                                            \
+    if (ring_of(rg)->exited) { lean_dec(path); lean_dec(path2); return io_errno(EBADF); } \
     BEGIN(OP_PLAIN, NULL, path)                                                         \
     op->aux[0] = path2;                                                                 \
     SQE()                                                                               \
@@ -1480,32 +1587,34 @@ PATH_OP(lean_io_uring_prep_unlinkat,
 PATH2_OP(lean_io_uring_prep_renameat,
          (b_lean_obj_arg rg, uint32_t olddfd, lean_obj_arg path, uint32_t newdfd, lean_obj_arg path2,
           uint32_t flags, uint64_t user_data, uint8_t sqe_flags, lean_obj_arg w),
-         io_uring_prep_renameat(sqe, (int32_t)olddfd, lean_string_cstr(path), (int32_t)newdfd,
-                                lean_string_cstr(path2), flags))
+         io_uring_prep_renameat(sqe, (int32_t)olddfd, path_c, (int32_t)newdfd,
+                                path2_c, flags))
 
 // Ring.prepLinkat (ring) (olddirfd : Int32) (path : String) (newdirfd : Int32) (path2 : String)
 //   (flags : UInt32) (userData) (sqeFlags)
 PATH2_OP(lean_io_uring_prep_linkat,
          (b_lean_obj_arg rg, uint32_t olddfd, lean_obj_arg path, uint32_t newdfd, lean_obj_arg path2,
           uint32_t flags, uint64_t user_data, uint8_t sqe_flags, lean_obj_arg w),
-         io_uring_prep_linkat(sqe, (int32_t)olddfd, lean_string_cstr(path), (int32_t)newdfd,
-                              lean_string_cstr(path2), (int)flags))
+         io_uring_prep_linkat(sqe, (int32_t)olddfd, path_c, (int32_t)newdfd,
+                              path2_c, (int)flags))
 
 // Ring.prepSymlinkat (ring) (target : String) (newdirfd : Int32) (linkpath : String) (userData) (sqeFlags)
 PATH2_OP(lean_io_uring_prep_symlinkat,
          (b_lean_obj_arg rg, lean_obj_arg path, uint32_t newdfd, lean_obj_arg path2,
           uint64_t user_data, uint8_t sqe_flags, lean_obj_arg w),
-         io_uring_prep_symlinkat(sqe, lean_string_cstr(path), (int32_t)newdfd, lean_string_cstr(path2)))
+         io_uring_prep_symlinkat(sqe, path_c, (int32_t)newdfd, path2_c))
 
 // Ring.prepOpenat2 (ring) (dirfd : Int32) (path : String) (flags mode resolve : UInt64) (userData) (sqeFlags)
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_openat2(b_lean_obj_arg rg, uint32_t dirfd, lean_obj_arg path,
                                                     uint64_t flags, uint64_t mode, uint64_t resolve,
                                                     uint64_t user_data, uint8_t sqe_flags,
                                                     lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
+  PATH_CHECK(path)
   BEGIN(OP_PLAIN, NULL, path)
   op->how = (struct open_how){ .flags = flags, .mode = mode, .resolve = resolve };
   SQE()
-  io_uring_prep_openat2(sqe, (int32_t)dirfd, lean_string_cstr(path), &op->how);
+  io_uring_prep_openat2(sqe, (int32_t)dirfd, path_c, &op->how);
   RETURN_ID();
 }
 
@@ -1513,6 +1622,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_openat2(b_lean_obj_arg rg, uint32_t 
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_ftruncate(b_lean_obj_arg rg, uint32_t fd, uint64_t len,
                                                       uint64_t user_data, uint8_t sqe_flags,
                                                       lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_ftruncate(sqe, (int32_t)fd, (loff_t)len);
@@ -1523,6 +1633,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_ftruncate(b_lean_obj_arg rg, uint32_
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_fadvise(b_lean_obj_arg rg, uint32_t fd, uint64_t offset,
                                                     uint64_t len, uint32_t advice, uint64_t user_data,
                                                     uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_fadvise64(sqe, (int32_t)fd, offset, (off_t)len, (int)advice);
@@ -1534,6 +1645,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_sync_file_range(b_lean_obj_arg rg, u
                                                             uint32_t len, uint32_t flags,
                                                             uint64_t user_data, uint8_t sqe_flags,
                                                             lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_sync_file_range(sqe, (int32_t)fd, len, offset, (int)flags);
@@ -1543,6 +1655,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_sync_file_range(b_lean_obj_arg rg, u
 // Ring.prepPipe (ring) (flags : UInt32) (userData) (sqeFlags)   -- buffer: both fds (decode with Cqe.pipeFds?)
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_pipe(b_lean_obj_arg rg, uint32_t flags, uint64_t user_data,
                                                  uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   lean_object *fds = lean_alloc_sarray(1, 0, 2 * sizeof(int));
   BEGIN(OP_PIPE, fds, NULL)
   SQE()
@@ -1556,6 +1669,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_splice(b_lean_obj_arg rg, uint32_t f
                                                    uint32_t fd_out, uint64_t off_out, uint32_t nbytes,
                                                    uint32_t flags, uint64_t user_data,
                                                    uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_splice(sqe, (int32_t)fd_in, (int64_t)off_in, (int32_t)fd_out, (int64_t)off_out,
@@ -1567,6 +1681,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_splice(b_lean_obj_arg rg, uint32_t f
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_tee(b_lean_obj_arg rg, uint32_t fd_in, uint32_t fd_out,
                                                 uint32_t nbytes, uint32_t flags, uint64_t user_data,
                                                 uint8_t sqe_flags, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_tee(sqe, (int32_t)fd_in, (int32_t)fd_out, nbytes, flags);
@@ -1578,6 +1693,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_tee(b_lean_obj_arg rg, uint32_t fd_i
 LEAN_EXPORT lean_obj_res lean_io_uring_prep_cancel_fd(b_lean_obj_arg rg, uint32_t fd, uint32_t flags,
                                                       uint64_t user_data, uint8_t sqe_flags,
                                                       lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   BEGIN(OP_PLAIN, NULL, NULL)
   SQE()
   io_uring_prep_cancel_fd(sqe, (int32_t)fd, flags);
@@ -1589,6 +1705,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_prep_cancel_fd(b_lean_obj_arg rg, uint32_
 // Ring.registerEventfd (ring : @& Ring) (fd : Int32) (async : Bool) : IO Unit
 LEAN_EXPORT lean_obj_res lean_io_uring_register_eventfd(b_lean_obj_arg rg, uint32_t fd, uint8_t async,
                                                         lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   int e = async ? io_uring_register_eventfd_async(&r->ring, (int32_t)fd)
                 : io_uring_register_eventfd(&r->ring, (int32_t)fd);
@@ -1597,6 +1714,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_register_eventfd(b_lean_obj_arg rg, uint3
 
 // Ring.unregisterEventfd (ring : @& Ring) : IO Unit
 LEAN_EXPORT lean_obj_res lean_io_uring_unregister_eventfd(b_lean_obj_arg rg, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   int e = io_uring_unregister_eventfd(&ring_of(rg)->ring);
   return e < 0 ? io_errno(-e) : io_unit();
 }
@@ -1606,6 +1724,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_unregister_eventfd(b_lean_obj_arg rg, lea
 // timeout; waitNr = 0: don't wait), then reaps up to `max` of them in one go.
 LEAN_EXPORT lean_obj_res lean_io_uring_wait_batch(b_lean_obj_arg rg, uint32_t wait_nr, uint32_t max,
                                                   uint64_t timeout_ns, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   if (wait_nr > 0) {
     for (;;) {
@@ -1697,6 +1816,7 @@ LEAN_EXPORT uint32_t lean_io_uring_open_flag(uint8_t which) {
 
 // Ring.opSupported (ring : @& Ring) (opcode : UInt8) : IO Bool
 LEAN_EXPORT lean_obj_res lean_io_uring_op_supported(b_lean_obj_arg rg, uint8_t opcode, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   struct io_uring_probe *probe = io_uring_get_probe_ring(&ring_of(rg)->ring);
   if (!probe) return io_errno(ENOMEM);
   int ok = io_uring_opcode_supported(probe, opcode);
@@ -1708,6 +1828,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_op_supported(b_lean_obj_arg rg, uint8_t o
 
 // Ring.submit (ring : @& Ring) : IO UInt32
 LEAN_EXPORT lean_obj_res lean_io_uring_submit(b_lean_obj_arg rg, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   int n = io_uring_submit(&r->ring);
   if (n < 0) return io_errno(-n);
@@ -1729,6 +1850,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_queue_exit(b_lean_obj_arg rg, lean_obj_ar
 
 // Ring.submitAndWait (ring : @& Ring) (waitNr : UInt32) : IO UInt32
 LEAN_EXPORT lean_obj_res lean_io_uring_submit_and_wait(b_lean_obj_arg rg, uint32_t wait_nr, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   int n = io_uring_submit_and_wait(&r->ring, wait_nr);
   if (n < 0) return io_errno(-n);
@@ -1738,6 +1860,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_submit_and_wait(b_lean_obj_arg rg, uint32
 
 // Ring.waitCqe (ring : @& Ring) : IO Cqe   -- blocks; consumes the CQE
 LEAN_EXPORT lean_obj_res lean_io_uring_wait_cqe(b_lean_obj_arg rg, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   for (;;) {
     struct io_uring_cqe *cqe;
@@ -1755,6 +1878,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_wait_cqe(b_lean_obj_arg rg, lean_obj_arg 
 // Ring.waitCqeTimeout (ring : @& Ring) (ns : UInt64) : IO (Option Cqe)
 // Blocks for at most `ns` (restarted if interrupted by a signal); none on timeout.
 LEAN_EXPORT lean_obj_res lean_io_uring_wait_cqe_timeout(b_lean_obj_arg rg, uint64_t ns, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   for (;;) {
     struct io_uring_cqe *cqe;
@@ -1777,6 +1901,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_wait_cqe_timeout(b_lean_obj_arg rg, uint6
 
 // Ring.peekCqe (ring : @& Ring) : IO (Option Cqe)   -- non-blocking
 LEAN_EXPORT lean_obj_res lean_io_uring_peek_cqe(b_lean_obj_arg rg, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   ring_t *r = ring_of(rg);
   for (;;) {
     struct io_uring_cqe *cqe;
@@ -1797,6 +1922,7 @@ LEAN_EXPORT lean_obj_res lean_io_uring_peek_cqe(b_lean_obj_arg rg, lean_obj_arg 
 
 // Ring.inflight (ring : @& Ring) : IO USize -- ops prepared but not yet reaped
 LEAN_EXPORT lean_obj_res lean_io_uring_inflight(b_lean_obj_arg rg, lean_obj_arg w) {
+  CHECK_ALIVE(ring_of(rg));
   return lean_io_result_mk_ok(lean_box_usize(ring_of(rg)->ops.len));
 }
 
@@ -1813,5 +1939,5 @@ LEAN_EXPORT lean_obj_res lean_io_uring_live_ops(lean_obj_arg w) {
 }
 
 // liburing version the shim was compiled against.
-LEAN_EXPORT uint32_t lean_io_uring_major_version(lean_obj_arg unit) { return IO_URING_VERSION_MAJOR; }
-LEAN_EXPORT uint32_t lean_io_uring_minor_version(lean_obj_arg unit) { return IO_URING_VERSION_MINOR; }
+LEAN_EXPORT uint32_t lean_io_uring_major_version(b_lean_obj_arg unit) { return IO_URING_VERSION_MAJOR; }
+LEAN_EXPORT uint32_t lean_io_uring_minor_version(b_lean_obj_arg unit) { return IO_URING_VERSION_MINOR; }

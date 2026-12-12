@@ -1942,22 +1942,22 @@ def typedDependent : Property where
       let buf : IoUring.Typed.PinnedBuffer n .owned := IoUring.Typed.PinnedBuffer.alloc n
       let readOp ← ring.prepReadPinned fd buf 0
       match ← readOp.wait with
-      | Except.ok (bytesRead, returnedBuf) =>
-        -- BytesRead n bound: bytesRead ≤ n by construction (kernel never reads more than requested)
-        expect (bytesRead == n) s!"read {bytesRead}, expected {n}"
-        expect (returnedBuf == data) "pinned read data mismatch"
+      | Except.ok r =>
+        -- BytesRead n bound: bytesRead ≤ n is now carried by the type (r.bytesRead : BytesRead n)
+        expect (r.bytesRead.val == n) s!"read {r.bytesRead.val}, expected {n}"
+        expect (r.buf.data == data) "pinned read data mismatch"
       | Except.error e => throw <| IO.userError s!"pinned read: {e}"
       -- Register the fd as a fixed file, then use Fin index
-      let _ ← ring.raw.registerFiles #[fd.raw]
+      let ft ← ring.registerFiles #[fd.raw]
       let fixedIdx : IoUring.Typed.FixedFile 1 := ⟨0, by decide⟩
-      let freadOp ← ring.prepReadFixedFile fixedIdx n 0
+      let freadOp ← ring.prepReadFixedFile ft fixedIdx n 0
       match ← freadOp.wait with
       | Except.ok buf => expect (buf == data) "fixed-file read mismatch"
       | Except.error e => throw <| IO.userError s!"fixed-file read: {e}"
       -- Close via normal fd
       let closeOp ← ring.prepClose fd
       let _ ← closeOp.wait
-      let _ ← ring.raw.unregisterFiles
+      let _ ← ring.unregisterFiles
       IO.FS.removeFile path)
 
 /-- Dependent types: linked SQE chain (open → write → read → close) runs in order,
