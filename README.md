@@ -10,11 +10,11 @@ liburing itself is vendored under `vendor/liburing` and built from source.
 
 | Module | What it provides |
 |---|---|
-| `IoUring.Raw` | Thin FFI bindings, close to 1:1 with liburing (C shim in `c/iouring_shim.c`). |
-| `IoUring.Typed` | Dependently-typed API: `Op cap α` (result type fixed per op), `Fd .open` / `Fd .closed` (no I/O on closed fds), `PinnedBuffer n s`, `Fin`-indexed registered files/buffers, typed `Errno`. |
+| `IoUring.Raw` | Thin FFI bindings, close to 1:1 with liburing (C shim in `c/iouring_shim.c`). The shim rejects paths with embedded NULs (`EINVAL`), returns `EBADF` on any op after an explicit `Ring.close`, and its finalizer drains in-flight ops before teardown (leaking the mapping rather than risking a kernel write into freed memory if draining fails). |
+| `IoUring.Typed` | Dependently-typed API: `Op cap α` (result type fixed per op), `Fd .open` / `Fd .closed` (closed fds carry `raw = -1`, no I/O on closed fds), `PinnedBuffer n s` / `PinnedReadResult n` (read results carry a proof `bytesRead ≤ n`), `FileTable n` / `BufferTable n size` tokens tying `Fin` indices to actually-registered tables, power-of-two-enforced `Ring.init`, typed `Errno`. |
 | `IoUring.Model` | Pure abstract transition system: `RingState`, `Action`, `Step` — no FFI, no IO. |
-| `IoUring.Proofs` | Invariant proofs over the model: capacity, CQ bounds, buffer-ID monotonicity (`BufIdMonotone`) and uniqueness (`AllBufsNodup`), no steps from a closed ring. |
-| `IoUring.Bridge` | Proof-carrying operations: each verified op returns `VRing s' cap × Op cap α ×' Step s a s'`, threading a ghost-indexed `RingState` through `IO`. Buffer IDs come from the ghost counter `s.nextBufId`, so disjointness is proved, not assumed. |
+| `IoUring.Proofs` | Invariant proofs over the model: capacity, CQ bound (`inFlight + pendingCQEs ≤ 2*cap`, backed by `pendingCQEs ≤ cap`), buffer-ID monotonicity (`BufIdMonotone`) and uniqueness (`AllBufsNodup`), no steps from a closed ring, plus step-projection lemmas (`submit_state`, `prep_sqPending`, …). |
+| `IoUring.Bridge` | Proof-carrying operations: each verified op returns `VRing s' cap × Op cap α ×' Step s a s'`, threading a ghost-indexed `RingState` through `IO`. Buffer IDs come from the ghost counter `s.nextBufId` (disjointness is proved, not assumed) and are tied to ops via `LeasedOp cap bufId α`, released by the opId-matched `waitReadV`. Covers the full model: `prep*V`, `prep*LinkedV`, `readvV`/`writevV`, `submitV`, `waitCQEV`, `reapV`, `closeRingV` (which really calls `io_uring_queue_exit`), plus `readFileAtV`/`writeFileAtV` combinators and `withRing`/`bracketRing` session runners. |
 
 ## Example
 
