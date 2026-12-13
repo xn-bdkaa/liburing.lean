@@ -3,6 +3,7 @@ import IoUring.Model
 import IoUring.Typed
 import IoUring.Proofs
 import IoUring.Bridge
+import IoUring.Async
 
 /-!
 # IoUring
@@ -16,4 +17,7 @@ Lean bindings to liburing.
 * `IoUring.Proofs`: invariant proofs over `Model` (capacity, CQ, deadlock, teardown).
 * `IoUring.Bridge`: proof-carrying operations that update `Ring.state` and return
   `Step` proofs, linking the IO API to the verified model.
+* `IoUring.Async`: asynchronous callback interface — `AsyncRing`/`AsyncOp` with
+  `onComplete` continuations, non-blocking `poll`, an event-loop `run`, and
+  `Task`-based `fork`.
 -/

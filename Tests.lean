@@ -2003,6 +2003,113 @@ def typedLinkedChain : Property where
       let _ ← closeOp.wait
       IO.FS.removeFile path)
 
+/-- Async interface: ops dispatched to `onComplete` continuations by the event
+loop (`AsyncRing.run`) complete with the same typed results as `Op.wait`, and
+`fork`/`Task.get` joins a single op. Writes run in one phase, reads in another
+(read-after-write ordering across phases). -/
+def asyncCallbacks : Property where
+  name := "async-callbacks"
+  gen env size := do
+    let n ← Gen.nat 1 6
+    let data ← Gen.bytes (← Gen.nat 1 (size * 64))
+    return (s!"{n} writes + {n} reads of {data.size} bytes via callbacks", do
+      let ring ← IoUring.Async.AsyncRing.init 8
+      let path := env.dir / "async_cb.txt"
+      let openA ← ring.prepOpenat IoUring.Typed.atFdcwd path.toString
+        (OpenFlags.rdwr ||| OpenFlags.creat ||| OpenFlags.trunc ||| OpenFlags.cloexec) 0o600
+      -- fork resolves the promise on the event-loop thread, not a worker
+      let openTask ← openA.fork
+      ring.run
+      let fd ← match openTask.get with
+        | .ok f => pure f
+        | .error e => throw <| IO.userError s!"open: {e}"
+      -- phase 1: n writes at disjoint offsets, dispatched by the event loop
+      let wResults ← IO.mkRef (#[] : Array (Nat × Except IoUring.Typed.Errno Nat))
+      for i in [0:n] do
+        let w ← ring.prepWrite fd data (i * data.size).toUInt64 i.toUInt64
+        w.onComplete fun r => wResults.modify (·.push (i, r))
+      ring.run
+      let ws ← wResults.get
+      expect (ws.size == n) s!"only {ws.size} of {n} write completions dispatched"
+      for (i, r) in ws do
+        match r with
+        | .ok k => expect (k == data.size) s!"write {i}: {k} of {data.size} bytes"
+        | .error e => throw <| IO.userError s!"write {i}: {e}"
+      -- phase 2: n reads at the same offsets
+      let rResults ← IO.mkRef (#[] : Array (Nat × Except IoUring.Typed.Errno ByteArray))
+      for i in [0:n] do
+        let rd ← ring.prepRead fd data.size (i * data.size).toUInt64 i.toUInt64
+        rd.onComplete fun r => rResults.modify (·.push (i, r))
+      ring.run
+      let rs ← rResults.get
+      expect (rs.size == n) s!"only {rs.size} of {n} read completions dispatched"
+      for (i, r) in rs do
+        match r with
+        | .ok buf => expect (buf == data) s!"read {i}: contents differ"
+        | .error e => throw <| IO.userError s!"read {i}: {e}"
+      -- fork a nop mid-stream: run resolves it, Task.get joins it
+      let np ← ring.prepNop 99
+      let npTask ← np.fork
+      ring.run
+      match npTask.get with
+      | .ok () => pure ()
+      | .error e => throw <| IO.userError s!"forked nop: {e}"
+      -- await drives the ring itself until the close completes
+      let closeA ← ring.prepClose fd
+      match ← closeA.await with
+      | .ok _ => pure ()
+      | .error e => throw <| IO.userError s!"close: {e}"
+      IO.FS.removeFile path)
+
+/-- Async multishot: a multishot poll's continuation fires per completion while
+`CqeFlags.more` is set and is released by the final (cancelled) completion, so
+`run` terminates and leaves no handlers registered. -/
+def asyncMultishot : Property where
+  name := "async-multishot"
+  gen env _ := do
+    return ("multishot poll on eventfd, then cancel", withFds env fun fds => do
+    let efd ← Sys.eventfd 0 (OpenFlags.cloexec ||| OpenFlags.nonblock)
+    fds.modify (·.push efd)
+    let ring ← IoUring.Async.AsyncRing.init 8
+    let efdFd : IoUring.Typed.Fd .open := { raw := efd }
+    let fired ← IO.mkRef 0
+    let last ← IO.mkRef (none : Option (Except IoUring.Typed.Errno Nat))
+    let pollA ← ring.prepPollMultishot efdFd PollMask.in
+    pollA.onComplete fun r => do
+      fired.modify (· + 1)
+      last.set (some r)
+    -- signal the eventfd through the ring itself: write the 8-byte value 1
+    let one : ByteArray := ⟨#[1,0,0,0,0,0,0,0]⟩
+    let wA ← ring.prepWrite efdFd one 0
+    wA.onComplete fun r => match r with
+      | .ok k => expect (k == 8) s!"eventfd write: {k}"
+      | .error e => throw <| IO.userError s!"eventfd write: {e}"
+    -- step manually until the poll fired at least once (5 s deadline)
+    let deadline := (← IO.monoNanosNow) + 5000 * 1000000
+    let mut firedOk := false
+    for _ in [0:5000] do
+      if !firedOk then
+        if (← fired.get) > 0 then firedOk := true
+        else
+          if (← IO.monoNanosNow) ≥ deadline then
+            throw <| IO.userError "multishot poll never fired"
+          _ ← ring.poll
+          IO.sleep 1
+    expect firedOk "multishot poll never fired"
+    -- cancel the poll; its final completion arrives without `CqeFlags.more`.
+    -- Drive the rest with the blocking loop (drains `pending` first, then waitCqe).
+    let cancelA ← pollA.cancel
+    cancelA.onComplete fun r => match r with
+      | .ok _ => pure ()
+      | .error e => throw <| IO.userError s!"cancel: {e}"
+    ring.runBlocking
+    expect ((← fired.get) ≥ 1) "no poll completion recorded"
+    match ← last.get with
+    | some (.error .ecanceled) => pure ()
+    | some r => throw <| IO.userError s!"final poll completion should be ECANCELED, got {r}"
+    | none => throw <| IO.userError "no poll completion recorded"
+    expect ((← ring.pendingHandlers) == 0) "handlers not released after final completion")
+
 def allProperties : List Property :=
   [roundtrip, model, accounting, sharedBufferUnchanged, badFd, dropPending,
    vectored, readvMismatch, linkOrder, linkFailure, chainOverflow, badSqeFlags,
@@ -2012,7 +2119,8 @@ def allProperties : List Property :=
    dropDisabledRing, fixedFiles, directAccept, fixedBuffers, fixedBufferBusy, bufRingRecv,
    bufRingSelect, sqpollDropPending, pollProp, udpProp, recvmsgMultishot, fdPassing, sockopts,
    fsModel, openat2Resolve, fileMisc, pipeSpliceTee, cancelFd, eventfdProp, waitBatchProp,
-   typedRoundtrip, typedError, typedMultiOp, typedSocket, typedDependent, typedLinkedChain]
+   typedRoundtrip, typedError, typedMultiOp, typedSocket, typedDependent, typedLinkedChain,
+   asyncCallbacks, asyncMultishot]
 
 /-! ## Driver -/
 

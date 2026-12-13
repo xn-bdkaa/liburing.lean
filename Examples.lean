@@ -175,6 +175,42 @@ def example7_bridge : IO Unit := do
   IO.println "See IoUring/Bridge.lean for the verified API"
   IO.println "example7: ok"
 
+/-! ## Example 8: Async interface — callbacks, event loop, and Tasks -/
+
+def example8_async : IO Unit := do
+  let ring ← IoUring.Async.AsyncRing.init 8
+  let path := "/tmp/io_uring_example8.txt"
+
+  -- Open with the blocking wait, then drive everything else async
+  let openA ← ring.prepOpenat atFdcwd path
+    (OpenFlags.rdwr ||| OpenFlags.creat ||| OpenFlags.trunc ||| OpenFlags.cloexec) 0o600
+  let fd ← (← openA.wait).getOrThrow
+  IO.println s!"opened {fd}"
+
+  let msg := "hello async!\n".toUTF8
+  -- Phase 1: fork the write (event loop resolves its promise), plus nop callbacks
+  let w ← ring.prepWrite fd msg 0
+  let wTask ← w.fork
+  let results ← IO.mkRef ([] : List String)
+  let n1 ← ring.prepNop 1
+  n1.onComplete fun r => results.modify (s!"nop1 → {r}" :: ·)
+  ring.run   -- dispatches until the write's promise and nop1's handler fired
+  match wTask.get with
+  | .ok n => IO.println s!"write → ok: {n} bytes (forked, resolved by run)"
+  | .error e => IO.println s!"write → error: {e}"
+
+  -- Phase 2: read back via callback
+  let rd ← ring.prepRead fd msg.size 0
+  rd.onComplete fun r => results.modify (s!"read → {r.map String.fromUTF8!}" :: ·)
+  ring.run
+  for line in (← results.get).reverse do IO.println line
+
+  -- await drives the ring itself until this op completes (ring-thread only)
+  let closeA ← ring.prepClose fd
+  let _ ← (← closeA.await).getOrThrow
+  IO.FS.removeFile path
+  IO.println "example8: ok"
+
 /-! ## Main -/
 
 def main : IO Unit := do
@@ -192,4 +228,6 @@ def main : IO Unit := do
   example6_tcp
   IO.println ""
   example7_bridge
+  IO.println ""
+  example8_async
   IO.println "\n=== all examples passed ==="

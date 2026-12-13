@@ -96,7 +96,13 @@ def atFdcwd : Fd .open := { raw := Raw.atFdcwd }
 /-! ## Pinned buffers with type-level capacity and state -/
 
 /-- Buffer lifecycle state: `.owned` means user code holds it exclusively,
-`.inFlight` means the kernel may be reading/writing it asynchronously. -/
+`.inFlight` means the kernel may be reading/writing it asynchronously.
+Lean 4 is non-linear, so the transition is a *convention*, not enforced by the
+type system: `prepReadPinned` takes the `.owned` handle (treat the variable as
+consumed — don't reuse it) and the completion hands the buffer back in `.owned`
+inside `PinnedReadResult n`. The `.inFlight` phantom exists for wrappers that
+thread ownership explicitly (the verified `IoUring.Bridge` layer ties buffers
+to ops via `LeasedOp`). -/
 inductive BufState where
   | owned | inFlight
   deriving Repr, BEq
@@ -295,13 +301,15 @@ def isPow2 (n : Nat) : Bool := n > 0 && (n &&& (n - 1)) == 0
 /-- A typed io_uring with a buffer for completions that arrived but haven't
 been matched to their `Op` yet. The phantom `cap` records the SQ capacity
 (power-of-two, as required by the kernel). The `state` ref tracks the
-abstract `Model.RingState` for verification — every operation updates it
-to match a valid `Model.Step`. -/
+abstract `Model.RingState` for verification — it is advanced by the verified
+`IoUring.Bridge` ops (not by the plain `prep*`/`wait` below) to match a valid
+`Model.Step`. -/
 structure Ring (cap : Nat) where
   raw : Raw.Ring
   /-- Completions reaped from the kernel but not yet claimed by `Op.wait`. -/
   pending : IO.Ref (Array Raw.Cqe)
-  /-- Abstract state for proof-carrying verification. -/
+  /-- Abstract state for proof-carrying verification; advanced by
+  `IoUring.Bridge` operations, not by `Ring.prep*`/`Op.wait`. -/
   state : IO.Ref Model.RingState
 
 /-- Wrap a raw ring, recording its SQ capacity as a phantom parameter. -/
@@ -532,11 +540,53 @@ def prepCancel {α : Type} (r : Ring cap) (target : Op cap α) (flags : UInt32 :
   let opId ← r.raw.prepCancel target.opId flags userData sqeFlags
   return { ring := r, opId }
 
+/-! ### Multishot ops and provided buffers -/
+
+/-- Queue a multishot accept: one completion per connection (`res` = its fd),
+flagged `CqeFlags.more` while the op stays armed. It ends with a completion
+without `more` — on error, or after `prepCancel`. -/
+def prepMultishotAccept (r : Ring cap) (fd : Fd .open) (flags : UInt32 := 0)
+    (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap (Fd .open)) := do
+  let opId ← r.raw.prepMultishotAccept fd.raw flags userData sqeFlags
+  return { ring := r, opId }
+
+/-- Create provided-buffer group `bgid` with `count` ring-owned buffers of
+`size` bytes each, for `*Select` and multishot recv ops. -/
+def setupBufRing (r : Ring cap) (bgid : UInt16) (count size : UInt32) : IO Unit :=
+  r.raw.setupBufRing bgid count size
+
+/-- Free provided-buffer group `bgid`. -/
+def freeBufRing (r : Ring cap) (bgid : UInt16) : IO Unit :=
+  r.raw.freeBufRing bgid
+
+/-- Queue a multishot `recv`: one completion per received chunk (the bytes,
+copied out of a buffer from group `bgid`), flagged `CqeFlags.more` while armed.
+Ends on EOF (`res = 0`), error, an empty pool, or `prepCancel`. -/
+def prepRecvMultishot (r : Ring cap) (fd : Fd .open) (bgid : UInt16) (flags : UInt32 := 0)
+    (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap ByteArray) := do
+  let opId ← r.raw.prepRecvMultishot fd.raw bgid flags userData sqeFlags
+  return { ring := r, opId }
+
+/-- Queue a multishot poll for `mask` on `fd`: a completion (`res` = the ready
+events) each time `fd` becomes ready, flagged `CqeFlags.more` while armed,
+until removed, cancelled or an error. -/
+def prepPollMultishot (r : Ring cap) (fd : Fd .open) (mask : UInt32)
+    (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap Nat) := do
+  let opId ← r.raw.prepPollMultishot fd.raw mask userData sqeFlags
+  return { ring := r, opId }
+
 /-! ### Pinned-buffer reads -/
 
 /-- Queue a read of up to `buf`'s capacity from `fd` at `offset` into a pinned buffer.
 Result: `PinnedReadResult n` — bytes read with a proof `bytesRead ≤ n`, plus the
-buffer back in `.owned`. -/
+buffer back in `.owned`.
+
+The buffer is passed by convention: don't use `buf` again until the op
+completes (Lean 4 is non-linear, so this isn't type-enforced; see `BufState`).
+The C shim only writes into `buf.data` in place when it is exclusively owned
+(refcount 1) with enough capacity — otherwise it allocates a fresh buffer — so
+a shared or undersized `ByteArray` is never mutated under you (see
+`Raw.Ring.prepRead`). -/
 def prepReadPinned (r : Ring cap) (fd : Fd .open) (buf : PinnedBuffer n .owned) (offset : UInt64)
     (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap (PinnedReadResult n)) := do
   if n > 0xFFFFFFFF then throw <| IO.userError "prepReadPinned: n exceeds UInt32.max"
@@ -549,6 +599,7 @@ def prepReadPinned (r : Ring cap) (fd : Fd .open) (buf : PinnedBuffer n .owned) 
 The `Fin` bound eliminates `EBADF` from out-of-range slot indices. -/
 def prepReadFixedFile (r : Ring cap) (_table : FileTable numFiles) (fileIdx : FixedFile numFiles) (len : Nat) (offset : UInt64)
     (userData : UInt64 := 0) (sqeFlags : UInt8 := 0) : IO (Op cap ByteArray) := do
+  if len > 0xFFFFFFFF then throw <| IO.userError "prepReadFixedFile: len exceeds UInt32.max"
   let opId ← r.raw.prepRead fileIdx.val.toInt32 .empty len.toUInt32 offset userData
     (sqeFlags ||| Raw.SqeFlags.fixedFile)
   return { ring := r, opId }
@@ -597,6 +648,7 @@ def prepWriteFixedBuf (r : Ring cap) (_table : BufferTable numBufs bufSize) (fd 
 Use `sqeFlags := 0` on the final op in the chain to terminate it. -/
 def prepReadLinked (r : Ring cap) (fd : Fd .open) (len : Nat) (offset : UInt64)
     (userData : UInt64 := 0) : IO (Op cap ByteArray) := do
+  if len > 0xFFFFFFFF then throw <| IO.userError "prepReadLinked: len exceeds UInt32.max"
   let opId ← r.raw.prepRead fd.raw .empty len.toUInt32 offset userData Raw.SqeFlags.ioLink
   return { ring := r, opId }
 

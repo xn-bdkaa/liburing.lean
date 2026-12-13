@@ -15,6 +15,7 @@ liburing itself is vendored under `vendor/liburing` and built from source.
 | `IoUring.Model` | Pure abstract transition system: `RingState`, `Action`, `Step` — no FFI, no IO. |
 | `IoUring.Proofs` | Invariant proofs over the model: capacity, CQ bound (`inFlight + pendingCQEs ≤ 2*cap`, backed by `pendingCQEs ≤ cap`), buffer-ID monotonicity (`BufIdMonotone`) and uniqueness (`AllBufsNodup`), no steps from a closed ring, plus step-projection lemmas (`submit_state`, `prep_sqPending`, …). |
 | `IoUring.Bridge` | Proof-carrying operations: each verified op returns `VRing s' cap × Op cap α ×' Step s a s'`, threading a ghost-indexed `RingState` through `IO`. Buffer IDs come from the ghost counter `s.nextBufId` (disjointness is proved, not assumed) and are tied to ops via `LeasedOp cap bufId α`, released by the opId-matched `waitReadV`. Covers the full model: `prep*V`, `prep*LinkedV`, `readvV`/`writevV`, `submitV`, `waitCQEV`, `reapV`, `closeRingV` (which really calls `io_uring_queue_exit`), plus `readFileAtV`/`writeFileAtV` combinators and `withRing`/`bracketRing` session runners. |
+| `IoUring.Async` | Asynchronous callback interface on top of `Typed`: `AsyncRing cap` + `AsyncOp cap α`. Handlers live in a `Std.HashMap` keyed by `OpId` (O(1) dispatch, re-registering replaces). Register a continuation per op with `onComplete` (multishot ops keep firing while `CqeFlags.more` is set), drive the ring non-blockingly with `poll` or an event loop with `run` (configurable idle sleep) / `runBlocking`, or `fork` an op — an `IO.Promise` resolved by the event-loop thread, joined with `Task.get`, so no background thread ever touches the ring. Completions of untracked ops fall back to the typed ring's pending buffer, so `.wait` still works for them. |
 
 ## Example
 
@@ -37,7 +38,7 @@ def main : IO Unit := do
   IO.println s!"wrote {n} bytes to {fd}"
 ```
 
-See `Examples.lean` for more (sockets, fixed files/buffers, linked SQEs, bridge ops).
+See `Examples.lean` for more (sockets, fixed files/buffers, linked SQEs, bridge ops, async callbacks/event loop).
 
 ## Build & test
 
